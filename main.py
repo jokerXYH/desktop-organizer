@@ -171,9 +171,14 @@ class AppContext:
             lambda: self.config.get("storageRoot", ""),
             self._snapshot_grid_dirs)
         self.panel = ControlPanel(self)
+        self._appearance_save_timer = QTimer(self.panel)
+        self._appearance_save_timer.setSingleShot(True)
+        self._appearance_save_timer.timeout.connect(self._save_grid_appearance)
         self.tray = None
         self.act_game_mode = None    # 托盘"游戏模式"菜单项（供状态同步）
         self.act_auto_organize = None  # 托盘"自动整理"菜单项（供状态同步）
+        self.act_layout_lock = None
+        self.act_tidy = None
         self._game_mode = False
         self._widgets_hidden = False  # F7 手动隐藏状态（跨重建保留）
         self.file_clipboard: list = []  # 内部剪切板：右键"剪切"的文件路径（供跨格子粘贴）
@@ -262,6 +267,7 @@ class AppContext:
         primary = QApplication.primaryScreen()
         screen = primary.availableGeometry() if primary is not None else QRect(0, 0, 1280, 800)
         screens = QApplication.screens()
+        screen_rects = [item.availableGeometry() for item in screens] or [screen]
         positions = self.config.setdefault("widgetPositions", {})
         layouts = self.config.setdefault("widgetLayouts", {})
         sizes = self.config.setdefault("widgetSizes", {})
@@ -270,26 +276,22 @@ class AppContext:
         mapped = self.config.get("gridPaths", {})
         titles = self.config.get("gridTitles", {})   # 显示名记忆：{分类键: 显示名}
         collapsed_map = self.config.get("widgetCollapsed", {})
-        need_save_default = False         # 是否有格子的位置需要写回配置
-        placed_rects: list = []           # 已落位格子的矩形：新格子据此避开重叠
         pending: list = []                # 没有有效记忆位置/副屏未就绪的格子
         restored: list = []               # 已按真实屏幕恢复的格子：检查重叠
 
-        def apply_resolution(widget, resolution):
-            """把恢复方案应用到窗口；返回是否需要保存布局。"""
-            widget._layout_desired_rect = QRect(resolution.desired)
-            widget._layout_provisional = bool(resolution.provisional)
-            if resolution.rect is None:
+        def apply_resolution(widget):
+            widget.set_appearance(self.config["gridTransparency"], self.config["gridBorder"],
+                                  self.config["gridCornerRadius"])
+            widget.set_layout_locked(self.config["layoutLocked"])
+            resolution = self._resolve_saved_geometry(widget, widget.grid_key, positions)
+            widget._layout_provisional = bool(resolution and resolution.provisional)
+            if resolution is None or resolution.rect is None or resolution.provisional:
                 pending.append(widget)
-                return False
-            target = QRect(resolution.rect.x(), resolution.rect.y(),
-                           widget.width(), widget.height())
-            target = clamp_rect_to_screens(target, current_screen_rects())
+                return
+            target = self._resolved_widget_rect(widget, resolution, screen_rects)
             widget.setGeometry(target)
-            placed_rects.append(target)
-            if not resolution.provisional:
+            if target == resolution.desired:
                 restored.append(widget)
-            return bool(resolution.changed) and not resolution.provisional
 
         for name in self.config.get("categories", []):
             folder = mapped.get(name) or os.path.join(root, name)
@@ -324,15 +326,7 @@ class AppContext:
                 on_tidy_layout=self.tidy_layout,
                 on_organize_desktop=self.organize_now,
                 grid_key=name)
-            resolution = self._resolve_saved_geometry(widget, name, positions)
-            if resolution is None:
-                pending.append(widget)
-                need_save_default = True
-            else:
-                need_save_default = apply_resolution(
-                    widget, resolution) or need_save_default
-            if name not in layouts:
-                need_save_default = True     # 旧配置首次启动：立即补写屏幕感知记录
+            apply_resolution(widget)
             self.widgets.append(widget)
 
         # 桌面搜索条：扁平形态（只有搜索框高度）、常驻桌面、可删除；位置记忆键名固定为"搜索"
@@ -354,47 +348,28 @@ class AppContext:
                 guide_hide=self.hide_guides,
                 on_tidy_layout=self.tidy_layout,
                 on_organize_desktop=self.organize_now)
-            resolution = self._resolve_saved_geometry(
-                search_widget, name, positions)
-            if resolution is None:
-                pending.append(search_widget)
-                need_save_default = True
-            else:
-                need_save_default = apply_resolution(
-                    search_widget, resolution) or need_save_default
-            if name not in layouts:
-                need_save_default = True
+            apply_resolution(search_widget)
             self.widgets.append(search_widget)
 
-        # 修复历史数据里的明显重叠：只处理超过较小窗口 40% 的重叠。
-        if len(restored) > 1:
-            rects = [QRect(w.x(), w.y(), w.width(), w.height())
-                     for w in restored]
+        rects = [widget.geometry() for widget in restored]
+        if not self.config["layoutLocked"]:
             resolved = layout_store.resolve_overlaps(
                 rects, screens, gap=WIDGET_GAP)
             for widget, rect in zip(restored, resolved):
                 if rect == widget.geometry():
                     continue
                 widget.setGeometry(rect)
-                need_save_default = True
+                self._save_widget_layout(widget, positions)
 
         # 无记忆位置或副屏未就绪的格子：统一在主屏排队落位，避开已恢复的格子。
+        placed_rects = [widget.geometry() for widget in self.widgets if widget not in pending]
         for widget in pending:
-            anchored = [rect for rect in placed_rects
-                        if screen.intersects(rect)]
-            point = plan_default_placement(
-                anchored, (widget.width(), widget.height()), screen)
-            widget.move(point)
-            placed_rects.append(QRect(point.x(), point.y(),
-                                      widget.width(), widget.height()))
-            if not widget._layout_provisional:
-                need_save_default = True
+            self._place_widget_in_area(widget, screen, placed_rects)
 
         for widget in self.widgets:
             widget.show()
 
-        if need_save_default:
-            self.save_all_positions()
+        self.save_all_positions()
         self._apply_visibility()
         self._sync_watcher_paths()
 
@@ -411,7 +386,7 @@ class AppContext:
                 return None
         return None
 
-    def _resolve_saved_geometry(self, widget, key, positions):
+    def _resolve_saved_geometry(self, widget, key, positions, screens=None):
         """读取新布局记录；旧配置则用 widgetPositions 构造兼容记录。"""
         record = self.config.get("widgetLayouts", {}).get(key)
         if layout_store.record_rect(record) is None:
@@ -421,16 +396,29 @@ class AppContext:
             record = {
                 "x": saved[0],
                 "y": saved[1],
-                "w": widget.width(),
-                "h": widget.height(),
+                "w": widget.layout_size().width(),
+                "h": widget.layout_size().height(),
             }
-        return layout_store.restore_layout(record, QApplication.screens())
+        return layout_store.restore_layout(record, QApplication.screens() if screens is None else screens)
 
     @staticmethod
     def _widget_screen(widget):
         """窗口中心所在屏幕；极端情况下回退主屏。"""
         return (QApplication.screenAt(widget.geometry().center())
                 or QApplication.primaryScreen())
+
+    @staticmethod
+    def _resolved_widget_rect(widget, resolution, screen_rects):
+        areas = [resolution.screen.availableGeometry()] if resolution.screen else screen_rects
+        return clamp_rect_to_screens(QRect(resolution.rect.topLeft(), widget.layout_size()), areas)
+
+    @staticmethod
+    def _place_widget_in_area(widget, area, placed):
+        size = widget.layout_size()
+        point = plan_default_placement([rect for rect in placed if area.intersects(rect)],
+                                       (size.width(), size.height()), area)
+        widget.setGeometry(clamp_rect_to_screens(QRect(point, size), [area]))
+        placed.append(widget.geometry())
 
     def _save_widget_layout(self, widget, positions=None) -> bool:
         """保存格子当前的显示器感知布局；临时布局不写回。"""
@@ -440,7 +428,6 @@ class AppContext:
         layouts = self.config.setdefault("widgetLayouts", {})
         layouts[widget.grid_key] = layout_store.make_layout_record(
             widget.geometry(), screen)
-        widget._layout_desired_rect = QRect(widget.geometry())
         if positions is not None:
             positions[widget.grid_key] = cfg.format_position(
                 widget.x(), widget.y())
@@ -477,15 +464,43 @@ class AppContext:
 
     # ---------- 外观对齐（整齐排列 / 收起） ----------
 
+    def set_grid_appearance(self, transparency: int, border: int, radius: int):
+        self.config.update(gridTransparency=transparency, gridBorder=border,
+                           gridCornerRadius=radius)
+        for widget in self.widgets:
+            widget.set_appearance(transparency, border, radius)
+        self._appearance_save_timer.start(250)
+
+    def _save_grid_appearance(self):
+        try:
+            cfg.save_config(self.config)
+        except OSError:
+            self.refresh_status("无法保存格子外观设置")
+
+    def set_layout_locked(self, locked: bool):
+        self.config["layoutLocked"] = bool(locked)
+        for widget in self.widgets:
+            widget.set_layout_locked(locked)
+        self.panel.set_layout_locked(locked)
+        if self.act_layout_lock is not None:
+            self.act_layout_lock.setChecked(locked)
+        if self.act_tidy is not None:
+            self.act_tidy.setEnabled(not locked)
+        cfg.save_config(self.config)
+        self.refresh_status("布局已锁定" if locked else "布局已解锁，可拖动标题栏或调整格子大小")
+
     def tidy_layout(self):
         """整齐排列：把可见格子整理为统一 16px 间距、边缘对齐的规整栅格。
 
         只调整几何（位置 + 容差内统一的尺寸），不触碰文件；同屏格子按屏分组、
         各自整理；已收起的格子只参与对位并锁定尺寸（展开高度记忆不被覆盖）。
         """
+        if self.config["layoutLocked"]:
+            self.refresh_status("请先解锁布局，再整齐排列格子")
+            return
         groups = {}
         for widget in self.widgets:
-            if not widget.isVisible():
+            if not widget.isVisible() or widget._layout_provisional:
                 continue
             screen = QApplication.screenAt(widget.geometry().center()) \
                 or QApplication.primaryScreen()
@@ -495,13 +510,19 @@ class AppContext:
             return
 
         changed = 0
+        insufficient_space = False
+        arranged = []
         for screen, screen_widgets in groups.items():
             rects = [QRect(w.x(), w.y(), w.width(), w.height())
                      for w in screen_widgets]
-            fixed = [bool(getattr(w, "_collapsed", False))
-                     for w in screen_widgets]
+            fixed = [w._collapsed or w._bar_mode for w in screen_widgets]
+            area = screen.availableGeometry()
             plan = plan_tidy_layout(
-                rects, screen.availableGeometry(), fixed=fixed)
+                rects, area, fixed=fixed)
+            if any(not area.contains(rect) for rect in plan):
+                insufficient_space = True
+                continue
+            arranged.extend(screen_widgets)
             for widget, rect in zip(screen_widgets, plan):
                 if widget.geometry() != rect:
                     widget.setGeometry(rect)
@@ -509,25 +530,33 @@ class AppContext:
 
         positions = self.config.setdefault("widgetPositions", {})
         sizes = self.config.setdefault("widgetSizes", {})
-        for widget in self.widgets:
-            if not widget.isVisible():
-                continue
-            widget._layout_provisional = False
+        for widget in arranged:
             self._save_widget_layout(widget, positions)
-            if not getattr(widget, "_collapsed", False):
+            if not widget._collapsed and not widget._bar_mode:
+                widget.remember_layout_size()
                 sizes[widget.grid_key] = cfg.format_position(
                     widget.width(), widget.height())
-        cfg.save_config(self.config)
+        if arranged:
+            cfg.save_config(self.config)
         if changed:
-            self.refresh_status(
-                f"已整齐排列 {changed} 个格子（间距统一 {WIDGET_GAP}px）")
+            status = f"已整齐排列 {changed} 个格子（间距统一 {WIDGET_GAP}px）"
+        elif insufficient_space:
+            status = "当前屏幕空间不足，已保留原排列"
         else:
-            self.refresh_status("格子已经排列整齐，无需调整")
+            status = "格子已经排列整齐，无需调整"
+        if changed and insufficient_space:
+            status += "，空间不足的屏幕已保留原排列"
+        self.refresh_status(status)
 
     def handle_collapse_changed(self, widget, collapsed: bool):
         """收起/展开状态变化：写入配置（跨重建保留）。"""
         self.config.setdefault(
             "widgetCollapsed", {})[widget.grid_key] = bool(collapsed)
+        if not widget._layout_provisional:
+            resolution = self._resolve_saved_geometry(
+                widget, widget.grid_key, self.config.get("widgetPositions", {}))
+            if resolution is not None and not resolution.provisional and resolution.rect is not None:
+                widget.setGeometry(self._resolved_widget_rect(widget, resolution, current_screen_rects()))
         cfg.save_config(self.config)
         self.refresh_status(
             f"「{widget.title}」{'已收起' if collapsed else '已展开'}")
@@ -562,21 +591,26 @@ class AppContext:
     # ---------- 位置记忆 ----------
 
     def handle_position_changed(self, widget: FileWidget):
-        """格子拖动停止（防抖后）：把新位置写入配置并持久化。"""
+        """格子拖动结束后保存新位置。"""
+        if self.config["layoutLocked"]:
+            return
         widget._layout_provisional = False
         positions = self.config.setdefault("widgetPositions", {})
         self._save_widget_layout(widget, positions)
         cfg.save_config(self.config)
 
     def save_all_positions(self):
-        """退出或首次布局时保存全部格子位置。
-
-        副屏暂时缺失的格子处于 provisional 状态：保留原目标坐标，跳过写入，
-        避免一次开机把副屏位置永久覆盖成主屏位置。
-        """
+        """保存新建格子的落点和面板位置，保留已有格子的正式布局。"""
         positions = self.config.setdefault("widgetPositions", {})
-        for w in self.widgets:
-            self._save_widget_layout(w, positions)
+        layouts = self.config.setdefault("widgetLayouts", {})
+        for widget in self.widgets:
+            if widget._layout_provisional:
+                continue
+            rect = layout_store.record_rect(layouts.get(widget.grid_key))
+            if rect is None:
+                self._save_widget_layout(widget, positions)
+            else:
+                positions[widget.grid_key] = cfg.format_position(rect.x(), rect.y())
         self.config["panelGeometry"] = cfg.format_geometry(
             self.panel.x(), self.panel.y(),
             self.panel.width(), self.panel.height())
@@ -594,12 +628,13 @@ class AppContext:
     # ---------- 屏幕变化守卫 ----------
 
     def _watch_screen_changes(self):
-        """监听显示器增删/分辨率变化：任何变化都把格子收回屏幕并写回配置。"""
+        """监听显示器增删、主屏和可用区域变化。"""
         app = QApplication.instance()
         if app is None:
             return
         app.screenAdded.connect(self._on_screens_changed)
         app.screenRemoved.connect(self._on_screens_changed)
+        app.primaryScreenChanged.connect(self._on_screens_changed)
         for screen in app.screens():
             self._hook_screen(screen)
         app.screenAdded.connect(self._hook_screen)
@@ -608,82 +643,76 @@ class AppContext:
         """订阅单个屏幕的几何变化（分辨率、任务栏、DPI 变动都会触发）。"""
         screen.geometryChanged.connect(self._on_screens_changed)
         screen.availableGeometryChanged.connect(self._on_screens_changed)
+        screen.logicalDotsPerInchChanged.connect(self._on_screens_changed)
 
     def _on_screens_changed(self, *_args):
         """屏幕变化信号可能成串到达：防抖后统一处理，避免连续重排。"""
-        self._screen_timer.start(400)
+        self._screen_timer.start(0)
         self._screen_settle_timer.start(2500)
 
     def _delayed_layout_restore(self):
         """登录后显示器枚举较慢时补一次恢复，副屏出现后把格子送回原位。"""
-        restored = self._restore_provisional_widgets()
         self.reclamp_widgets()
-        if restored:
-            self.refresh_status(f"副屏已就绪，{restored} 个格子已回到保存位置")
 
     def _restore_provisional_widgets(self, screens=None) -> int:
         """副屏出现后回放 provisional 格子；返回真正回到保存位置的格子数。"""
-        screens = list(screens or QApplication.screens())
+        screens = list(QApplication.screens() if screens is None else screens)
         layouts = self.config.setdefault("widgetLayouts", {})
         positions = self.config.setdefault("widgetPositions", {})
         restored = 0
+        migrated = False
         for widget in self.widgets:
             if not getattr(widget, "_layout_provisional", False):
                 continue
-            resolution = layout_store.restore_layout(
-                layouts.get(widget.grid_key), screens)
+            resolution = self._resolve_saved_geometry(widget, widget.grid_key, positions, screens)
             if (resolution is None or resolution.provisional
                     or resolution.rect is None):
                 continue
-            target = QRect(resolution.rect.x(), resolution.rect.y(),
-                           widget.width(), widget.height())
-            target = clamp_rect_to_screens(
-                target, [screen.availableGeometry() for screen in screens])
+            target = self._resolved_widget_rect(widget, resolution, [])
             widget.setGeometry(target)
             widget._layout_provisional = False
-            widget._layout_desired_rect = QRect(resolution.desired)
-            self._save_widget_layout(widget, positions)
+            if layout_store.record_rect(layouts.get(widget.grid_key)) is None:
+                migrated = self._save_widget_layout(widget, positions) or migrated
             restored += 1
-        if restored:
+        if migrated:
             cfg.save_config(self.config)
         return restored
 
     def reclamp_widgets(self) -> int:
-        """把所有格子收进屏幕可见区域（屏幕变化自动触发；托盘菜单也能手动触发）。
-
-        返回被移动的格子数量；修正后的位置会写回配置。
-        """
+        """收回越界格子，目标屏恢复后按保存的布局归位。"""
         screens = list(QApplication.screens())
-        self._restore_provisional_widgets(screens)
-        screen_rects = [screen.availableGeometry() for screen in screens]
-        positions = self.config.setdefault("widgetPositions", {})
-        layouts = self.config.setdefault("widgetLayouts", {})
-        moved = 0
+        if not screens:
+            return 0
         for widget in self.widgets:
-            if getattr(widget, "_layout_provisional", False):
-                continue
-            rect = QRect(widget.x(), widget.y(),
-                         widget.width(), widget.height())
-            resolution = layout_store.restore_layout(
-                layouts.get(widget.grid_key), screens)
+            widget.cancel_layout_edit()
+        moved = self._restore_provisional_widgets(screens)
+        screen_rects = [screen.availableGeometry() for screen in screens]
+        primary = QApplication.primaryScreen() or screens[0]
+        positions = self.config.get("widgetPositions", {})
+        placed, pending = [], []
+        for widget in self.widgets:
+            rect = widget.geometry()
+            resolution = self._resolve_saved_geometry(widget, widget.grid_key, positions, screens)
             if resolution is not None and resolution.provisional:
-                # 目标屏暂时缺失：保留当前位置与目标坐标，等屏幕回来再回放。
+                if not widget._layout_provisional or not any(area.contains(rect) for area in screen_rects):
+                    pending.append(widget)
+                else:
+                    placed.append(rect)
                 widget._layout_provisional = True
-                widget._layout_desired_rect = QRect(resolution.desired)
                 continue
             if resolution is not None and resolution.rect is not None:
-                target = QRect(resolution.rect.x(), resolution.rect.y(),
-                               widget.width(), widget.height())
-                target = clamp_rect_to_screens(target, screen_rects)
+                target = self._resolved_widget_rect(widget, resolution, screen_rects)
             else:
                 target = clamp_rect_to_screens(rect, screen_rects)
-            if target == rect:
-                continue
-            widget.setGeometry(target)
-            self._save_widget_layout(widget, positions)
-            moved += 1
+            if target != rect:
+                widget.setGeometry(target)
+                moved += 1
+            placed.append(widget.geometry())
+        for widget in pending:
+            before = widget.geometry()
+            self._place_widget_in_area(widget, primary.availableGeometry(), placed)
+            moved += widget.geometry() != before
         if moved:
-            cfg.save_config(self.config)
             self.refresh_status(f"已把 {moved} 个格子移回屏幕内")
         return moved
 
@@ -720,6 +749,9 @@ class AppContext:
 
     def handle_size_changed(self, widget: FileWidget):
         """窗口宽高变化（拖拽边缘调整）后写入配置持久化。"""
+        if self.config["layoutLocked"]:
+            return
+        widget._layout_provisional = False
         sizes = self.config.setdefault("widgetSizes", {})
         sizes[widget.grid_key] = cfg.format_position(widget.width(),
                                                      widget.height())
@@ -1229,6 +1261,9 @@ class AppContext:
         """
         if self._game_mode or not self.config.get("autoOrganize", False):
             return
+        if self.panel.file_operation_active:
+            self._auto_timer.start(AUTO_CONFIRM_MS)
+            return
         current = set(self._list_desktop())
         new_names = current - self._auto_seen
         pending = set(self._auto_stable) | new_names
@@ -1273,6 +1308,9 @@ class AppContext:
         if self._game_mode or not self.config.get("autoOrganize", False):
             return
         if not self._auto_stable:
+            return
+        if self.panel.file_operation_active:
+            self._auto_confirm_timer.start(AUTO_CONFIRM_MS)
             return
         stable, churning = [], []
         for name, snap in list(self._auto_stable.items()):
@@ -1368,12 +1406,20 @@ class AppContext:
         self.refresh_all()
         self.panel.status_label.setText(f"已整理 {count} 个文件/文件夹")
 
-    def on_undo(self, restored: int, skipped: int):
+    def on_undo(self, restored: int, skipped: int, restored_paths=()):
         """撤销/恢复完成后的刷新与状态提示。"""
+        if restored_paths and self.config.get("autoOrganize", False):
+            desktop = os.path.normcase(os.path.abspath(org.get_desktop_path()))
+            for path in restored_paths:
+                folder, name = os.path.split(os.path.abspath(path))
+                if os.path.normcase(folder) == desktop:
+                    self._auto_seen.add(name)
+                    self._forget_pending(name)
+                    self._auto_attempts.pop(name, None)
         self.refresh_all()
-        msg = f"已恢复 {restored} 个文件到原位置"
+        msg = f"已恢复 {restored} 项"
         if skipped:
-            msg += f"（{skipped} 个跳过：源位置或目标已变化）"
+            msg += f"，{skipped} 项未恢复，记录已保留，可稍后重试"
         self.panel.status_label.setText(msg)
 
     def on_widgets_rebuild(self):
@@ -1569,7 +1615,11 @@ def main():
     act_organize.triggered.connect(ctx.organize_now)
     act_toggle = QAction("显示/隐藏格子 (F7)", menu)
     act_toggle.triggered.connect(ctx.toggle_widgets)
+    act_lock = QAction("锁定格子布局", menu, checkable=True)
+    act_lock.setChecked(ctx.config["layoutLocked"])
+    act_lock.triggered.connect(ctx.set_layout_locked)
     act_tidy = QAction("整齐排列格子", menu)
+    act_tidy.setEnabled(not ctx.config["layoutLocked"])
     act_tidy.triggered.connect(ctx.tidy_layout)
     act_rescue = QAction("把所有格子移回屏幕内", menu)
     act_rescue.triggered.connect(ctx.reclamp_widgets)
@@ -1582,12 +1632,14 @@ def main():
         lambda checked: ctx.set_auto_organize(checked))
     act_quit = QAction("退出", menu)
     act_quit.triggered.connect(app.quit)
-    for act in (act_panel, act_organize, act_toggle, act_tidy, act_rescue,
+    for act in (act_panel, act_organize, act_toggle, act_lock, act_tidy, act_rescue,
                 act_game, act_auto):
         menu.addAction(act)
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
+    ctx.act_layout_lock = act_lock
+    ctx.act_tidy = act_tidy
     tray.setToolTip(f"桌面分类助手 v{cfg.APP_VERSION}")
     # 左键单击 / 双击托盘图标 = 打开控制面板（符合大多数托盘应用的习惯）
     tray.activated.connect(

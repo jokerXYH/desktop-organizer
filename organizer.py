@@ -261,23 +261,20 @@ def move_entry(src: str, dst: str) -> bool:
     return True
 
 
-# 合并去重时判定"同一份内容"的修改时间容差（秒）：沿用 robocopy 的口径
-_SAME_CONTENT_TOLERANCE_S = 2
-
-
 def _same_content(path_a: str, path_b: str) -> bool:
-    """两个文件能否视为"同一份内容"：大小一致 + 修改时间相差 2 秒内。
-
-    沿用 robocopy 的判定口径，不逐字节比对——收纳库里常有 GB 级大文件，
-    全量哈希会让整理卡住。判定为同一份时桌面那份会被送去回收站（可人工
-    找回），所以口径取"保守"而非"激进"：大小或时间对不上就保留两份。
-    """
+    """逐字节确认小文件的内容。大文件直接改名保留，避免长时间阻塞界面。"""
     try:
         stat_a, stat_b = os.stat(path_a), os.stat(path_b)
+        if (stat_a.st_size != stat_b.st_size or stat_a.st_size > 8 * 1024 * 1024
+                or abs(stat_a.st_mtime - stat_b.st_mtime) > 2):
+            return False
+        with open(path_a, "rb") as first, open(path_b, "rb") as second:
+            for chunk in iter(lambda: first.read(128 * 1024), b""):
+                if chunk != second.read(len(chunk)):
+                    return False
+            return not second.read(1)
     except OSError:
         return False
-    return (stat_a.st_size == stat_b.st_size
-            and abs(stat_a.st_mtime - stat_b.st_mtime) <= _SAME_CONTENT_TOLERANCE_S)
 
 
 def _remove_empty_dir(path: str) -> None:
@@ -370,6 +367,10 @@ def _iter_candidates(desktop_path: str, storage_root: str,
         if is_within(src, storage_root):
             continue
         if os.path.isdir(src):
+            if is_within(storage_root, src):
+                if skip_sink is not None:
+                    skip_sink.append(name)
+                continue
             if not include_folders:
                 if skip_sink is not None:
                     skip_sink.append(name)   # 文件夹开关关闭：有意留在桌面
@@ -419,7 +420,11 @@ def organize_desktop(desktop_path: str, storage_root: str,
             desktop_path, storage_root, include_shortcuts, include_folders,
             only_names, skip_in_progress, skipped_names, enabled_categories):
         dest_dir = os.path.join(storage_root, category)
-        os.makedirs(dest_dir, exist_ok=True)
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+        except OSError:
+            failed_names.append(name)
+            continue
         existing = os.path.join(dest_dir, name)
         if os.path.isdir(src) and os.path.isdir(existing):
             # 目标已有同名文件夹：合并进去（并在其中按内容去重），而不是生成
@@ -448,7 +453,7 @@ def organize_desktop(desktop_path: str, storage_root: str,
 def preview_organize(desktop_path: str, storage_root: str,
                      include_shortcuts: bool = False,
                      include_folders: bool = True,
-                     enabled_categories=None) -> List[Tuple[str, str]]:
+                     enabled_categories=None, skipped_names=None) -> List[Tuple[str, str]]:
     """整理前预览：返回将被移动的 (分类名, 名称) 列表，不产生任何实际改动。
 
     预览与实际整理共用同一枚举逻辑与 enabled_categories 限制，
@@ -456,10 +461,10 @@ def preview_organize(desktop_path: str, storage_root: str,
     """
     return [(category, name) for name, _src, category in _iter_candidates(
         desktop_path, storage_root, include_shortcuts, include_folders,
-        enabled_categories=enabled_categories)]
+        skip_sink=skipped_names, enabled_categories=enabled_categories)]
 
 
-def undo_moves(records: List[MoveRecord]) -> List[MoveRecord]:
+def undo_moves(records: List[MoveRecord], restored_paths=None) -> List[MoveRecord]:
     """撤销一批移动：把文件从 dst 移回 src，返回实际恢复成功的记录。
 
     按记录逆序恢复；目标或源异常时跳过该条，不中断整体流程。
@@ -471,14 +476,17 @@ def undo_moves(records: List[MoveRecord]) -> List[MoveRecord]:
         src = rec.src
         if not src:
             continue
-        if os.path.exists(src):
-            src = unique_path(src)  # 原位置已有同名文件则改名恢复
-        os.makedirs(os.path.dirname(src), exist_ok=True)
-        # 用 move_entry 而非裸 shutil.move：收纳进来的只读文件若直接跨盘搬回，
-        # 会"复制成功、删源失败"，在收纳库里留下副本（撤销不完全）。
-        if not move_entry(rec.dst, src):
+        try:
+            if os.path.exists(src):
+                src = unique_path(src)  # 原位置已有同名文件则改名恢复
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            if not move_entry(rec.dst, src):
+                continue
+        except OSError:
             continue
         restored.append(rec)
+        if restored_paths is not None:
+            restored_paths.append(src)
     return restored
 
 

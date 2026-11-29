@@ -4,7 +4,7 @@
 视觉原则：
 - 半透明深色玻璃：让桌面壁纸透出来，但不影响文字可读性；
 - 冷灰青作为唯一强调色，低饱和、无发光、无霓虹；
-- 只用 1px 细线、轻微渐变和极淡的内高光营造"科技感"，不堆装饰。
+- 格子使用单层细线和轻微渐变。
 """
 from PySide6.QtGui import QColor
 
@@ -28,12 +28,10 @@ PALETTE = {
     "danger": "#CE8A82",
 }
 
-# 格子玻璃底：保留约 15%~20% 的桌面透出，文字对比度仍足够
-GRID_BG_TOP = QColor(20, 27, 34, 200)
-GRID_BG_BOTTOM = QColor(11, 16, 21, 210)
-GRID_BORDER = QColor(255, 255, 255, 34)
-GRID_INNER = QColor(255, 255, 255, 18)
-GRID_SEPARATOR = QColor(255, 255, 255, 30)
+GRID_BG_TOP = QColor(17, 23, 29)
+GRID_BG_BOTTOM = QColor(9, 14, 18)
+GRID_BORDER = QColor(218, 230, 235)
+GRID_SEPARATOR = QColor(255, 255, 255, 20)
 GRID_ACCENT = QColor(127, 179, 164)
 
 COLOR_TEXT = PALETTE["ink"]
@@ -133,6 +131,13 @@ QComboBox::drop-down{border:none;width:24px;}
 QComboBox QAbstractItemView{background:#141C22;color:#E6EDF1;outline:0;
           border:1px solid rgba(255,255,255,30);border-radius:10px;padding:4px;
           selection-background-color:rgba(127,179,164,40);}
+QSlider#gridTransparency{min-height:26px;}
+QSlider#gridTransparency::groove:horizontal{height:4px;background:#35434A;border-radius:2px;}
+QSlider#gridTransparency::sub-page:horizontal{background:#6FA492;border-radius:2px;}
+QSlider#gridTransparency::handle:horizontal{width:13px;margin:-6px 0;
+          border:1px solid #A5C6BB;border-radius:7px;background:#7FB3A4;}
+QSlider#gridTransparency::handle:horizontal:hover{background:#A5C6BB;}
+QSlider#gridTransparency:focus::handle:horizontal{border:2px solid #E6EDF1;}
 QListWidget{background:rgba(0,0,0,55);border:1px solid rgba(255,255,255,22);
             border-radius:12px;outline:0;padding:5px;color:#E6EDF1;}
 QListWidget::item{padding:8px;border-radius:8px;}

@@ -25,18 +25,18 @@ from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont,
                            QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication,
                                QFileIconProvider, QHBoxLayout, QInputDialog,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem,
                                QListView, QMenu, QMessageBox, QStyle,
-                               QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget)
 
 from organizer import (CATEGORY_RULES, FOLDER_CATEGORY, move_to_recycle_bin,
                        rename_entry)
+import config as cfg
 import theme
 
 # 格子外观常量
 WIDGET_WIDTH = 270        # 格子宽度（像素）
 WIDGET_HEIGHT = 360       # 格子高度（像素）
-CORNER_RADIUS = 16        # 圆角半径
 ICON_SIZE = 38            # 图标模式下文件图标的边长（像素）
 GRID_CELL_W = 76          # 图标模式网格单元宽（保证每行 3 列排满）
 GRID_TEXT_LINES = 3       # 图标模式下文件名最多显示几行（超出才用省略号）
@@ -57,7 +57,6 @@ SEARCH_GRID_TITLE = "搜索"
 
 # 性能与行为常量
 MAX_LIST_ITEMS = 200            # 列表最多渲染的条目数，防止大目录拖慢游戏
-POSITION_SAVE_DELAY_MS = 600    # 拖动停止后延迟保存位置的防抖时间
 SNAP_DISTANCE = 10              # 拖动窗口时与其它格子边缘对齐的吸附距离（像素）
 
 # 格子条目的拖出效果：只声明"移动"，避免跨盘（D: 收纳库 -> C: 桌面）被系统
@@ -68,7 +67,6 @@ DRAG_ACTION = Qt.MoveAction
 RESIZE_EDGE = 8                 # 边缘/角落拖拽热区宽度（像素；6px 在小格子上难点中）
 MIN_WIDGET_W, MIN_WIDGET_H = 170, 150      # 窗口最小宽高
 MAX_WIDGET_W, MAX_WIDGET_H = 1200, 1200    # 窗口最大宽高
-SIZE_SAVE_DELAY_MS = 600        # 尺寸保存防抖（与位置保存同节奏）
 
 # 图标/列宽缩放（Ctrl+滚轮）：按档位缩放单元格，窗口尺寸不变
 SCALE_LEVELS = (0.75, 0.85, 1.0, 1.15, 1.3, 1.5)
@@ -87,10 +85,6 @@ THUMB_MAX_SRC_BYTES = 40 * 1024 * 1024   # 超大图不缩略（PNG 需全量解
 THUMB_CACHE_MAX = 500                    # 缩略图缓存上限，超出后淘汰最早的一半
 
 # 瓷白纸感主题：颜色与控件样式集中在 theme.py，格子/面板/对话框共用。
-COLOR_BG = theme.GRID_BG_TOP
-COLOR_BG_BOTTOM = theme.GRID_BG_BOTTOM
-COLOR_BORDER = theme.GRID_BORDER
-COLOR_INNER_HIGHLIGHT = theme.GRID_INNER
 COLOR_SEPARATOR = theme.GRID_SEPARATOR
 COLOR_TEXT = theme.COLOR_TEXT
 COLOR_TEXT_DIM = theme.COLOR_TEXT_DIM
@@ -702,13 +696,15 @@ def plan_default_placement(rects, size, screen, gap: int = WIDGET_GAP,
     """为"没有位置记忆"的新格子挑选落点（默认布局，纯逻辑可单测）。
 
     优先级：① 贴到右侧列的下缘（右缘对齐统一外边距）；② 右侧列放不下时，
-    在整块左侧开新列、顶部与整块对齐；③ 两侧都放不下时贴左缘自上而下扫描空位。
+    在整块左侧开新列、顶部与整块对齐；③ 空间不足时在屏内找重叠最少的位置。
     """
-    width, height = int(size[0]), int(size[1])
-    left_limit = screen.x() + margin
-    right_limit = screen.x() + screen.width() - margin
-    bottom_limit = screen.y() + screen.height() - margin
-    top = screen.y() + margin
+    width, height = min(int(size[0]), screen.width()), min(int(size[1]), screen.height())
+    margin_x = min(margin, (screen.width() - width) // 2)
+    margin_y = min(margin, (screen.height() - height) // 2)
+    left_limit = screen.x() + margin_x
+    right_limit = screen.x() + screen.width() - margin_x
+    bottom_limit = screen.y() + screen.height() - margin_y
+    top = screen.y() + margin_y
 
     x = max(left_limit, right_limit - width)
     zone = [r for r in rects if r.x() < x + width and r.x() + r.width() > x]
@@ -722,18 +718,31 @@ def plan_default_placement(rects, size, screen, gap: int = WIDGET_GAP,
     if rects:                                  # 整块左侧开新列
         new_x = min(r.x() for r in rects) - gap - width
         new_y = min(r.y() for r in rects)
-        if new_x >= left_limit:
+        if new_x >= left_limit and top <= new_y <= bottom_limit - height:
             return QPoint(new_x, new_y)
 
     scan_x, scan_y = left_limit, top             # 兜底：自上而下扫描空位
-    for _ in range(50):
+    while scan_y + height <= bottom_limit:
         blocked = [r for r in rects
                    if r.x() < scan_x + width and r.x() + r.width() > scan_x
                    and r.y() < scan_y + height and r.y() + r.height() > scan_y]
         if not blocked:
             return QPoint(scan_x, scan_y)
         scan_y = max(r.y() + r.height() for r in blocked) + gap
-    return QPoint(scan_x, scan_y)
+    xs, ys = {left_limit, x}, {top, bottom_limit - height}
+    for rect in rects:
+        xs.add(min(x, max(left_limit, rect.left() - gap - width)))
+        xs.add(min(x, max(left_limit, rect.right() + 1 + gap)))
+        ys.add(min(bottom_limit - height, max(top, rect.top() - gap - height)))
+        ys.add(min(bottom_limit - height, max(top, rect.bottom() + 1 + gap)))
+
+    def score(point):
+        candidate = QRect(point, QSize(width, height))
+        overlaps = (candidate.intersected(rect) for rect in rects)
+        return (sum(overlap.width() * overlap.height() for overlap in overlaps),
+                candidate in rects, point.y(), -point.x())
+
+    return min((QPoint(px, py) for px in xs for py in ys), key=score)
 
 
 def wrap_icon_label(text: str, metrics, width: int,
@@ -1049,13 +1058,16 @@ class FileWidget(QWidget):
         self._init_size = self._clamp_size(size)   # 窗口尺寸记忆 (宽, 高)
         self._resizable = True         # 是否允许拖边缘调整大小（扁平搜索条关闭）
         self._bar_mode = False         # 是否"只有内容区、无标题栏"的扁平形态
+        self._layout_locked = False
+        self.set_appearance(cfg.DEFAULT_CONFIG["gridTransparency"],
+                            cfg.DEFAULT_CONFIG["gridBorder"],
+                            cfg.DEFAULT_CONFIG["gridCornerRadius"])
+        self._edit_start_geometry = None
         self._drag_pos = None          # 窗口拖动的起始鼠标偏移
-        self._drag_screens = None      # 拖动期间复用的屏幕矩形快照
         self._resize_edge = None       # 正在拖拽调整的边缘：right / bottom / corner
         self._resize_from = None       # 调整开始时的 (鼠标全局坐标, 宽, 高)
         self._position_ready = False   # 首次 show 之前不保存位置（避免覆盖记忆值）
         self._layout_provisional = False  # 目标屏未就绪：当前位置仅临时显示，不写回
-        self._layout_desired_rect = None  # 目标屏恢复后应回到的保存矩形
         self._drag_active = False      # 是否有文件正悬停拖拽在本格子上（高亮提示）
         self._item_total = 0           # 最近一次刷新的条目总数（供标题旁计数显示）
         self._is_empty = False         # 最近一次刷新是否为空（空状态走引导布局）
@@ -1071,6 +1083,7 @@ class FileWidget(QWidget):
         self.resize(WIDGET_WIDTH, WIDGET_HEIGHT)
 
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SetNoConstraint)
         layout.setContentsMargins(10, 6, 10, 10)
         layout.setSpacing(4)
 
@@ -1089,21 +1102,32 @@ class FileWidget(QWidget):
         self.count_label.setFont(QFont(theme.FONT_FAMILY, 8))
         self.count_label.setStyleSheet(
             f"color:{COLOR_TEXT_DIM};background:transparent;")
-        self.open_btn = QLabel("打开")
+        self.open_btn = QToolButton()
+        self.open_btn.setText("打开")
+        self.open_btn.setToolTip("在资源管理器中打开此文件夹")
         self.open_btn.setFont(QFont(theme.FONT_FAMILY, 9))
-        # "打开"按钮：低调文字按钮，悬停时叠一层深青浅底。
-        self.open_btn.setStyleSheet(
-            f"QLabel{{color:{COLOR_ACCENT};background:transparent;"
-            "padding:3px 8px;border-radius:8px;}"
-            "QLabel:hover{background:rgba(127,179,164,26);}")
-        self.open_btn.setCursor(Qt.PointingHandCursor)
-        self.open_btn.mousePressEvent = self._open_folder  # 点击打开收纳文件夹
+        self.open_btn.clicked.connect(self._open_folder)
+        self.collapse_btn = QToolButton()
+        self.collapse_btn.setText("-")
+        self.collapse_btn.setAccessibleName("收起格子")
+        self.collapse_btn.setToolTip("收起格子")
+        self.collapse_btn.clicked.connect(lambda: self.set_collapsed(not self._collapsed))
+        for button in (self.open_btn, self.collapse_btn):
+            button.setFocusPolicy(Qt.StrongFocus)
+            button.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                f"QToolButton{{color:{COLOR_ACCENT};background:transparent;"
+                "padding:2px 6px;border:1px solid transparent;border-radius:6px;}"
+                "QToolButton:hover{background:rgba(127,179,164,26);}"
+                f"QToolButton:focus{{border-color:{COLOR_ACCENT};}}")
         title_row.addWidget(self.accent_bar)
         title_row.addSpacing(4)
         title_row.addWidget(self.title_label)
         title_row.addWidget(self.count_label)
         title_row.addStretch()
         title_row.addWidget(self.open_btn)
+        title_row.addWidget(self.collapse_btn)
         layout.addLayout(title_row)
 
         # 文件列表：图标视图（默认）或紧凑列表
@@ -1131,16 +1155,6 @@ class FileWidget(QWidget):
             lambda path, size, image: _dispatch_thumb(widget_ref, path, size, image))
         get_thumbnail_service().ready.connect(self._thumb_slot)
 
-        # 位置保存防抖定时器：拖动停止 POSITION_SAVE_DELAY_MS 后才上报
-        self._pos_timer = QTimer(self)
-        self._pos_timer.setSingleShot(True)
-        self._pos_timer.timeout.connect(self._emit_position)
-
-        # 尺寸保存防抖定时器：拖拽调整窗口宽高停止后上报
-        self._size_timer = QTimer(self)
-        self._size_timer.setSingleShot(True)
-        self._size_timer.timeout.connect(self._emit_size)
-
         self._apply_window_size(*self._init_size)  # 应用窗口尺寸记忆
         self._apply_scale(self.scale)              # 应用图标/列宽缩放记忆
         self.set_preview(preview_icons)
@@ -1149,33 +1163,32 @@ class FileWidget(QWidget):
 
     # ---------- 外观绘制 ----------
 
-    def paintEvent(self, event):
-        """直接绘制瓷白纸面：纸色渐变 + 细边 + 内高光 + 渐隐分隔线。
+    def set_appearance(self, transparency: int, border_alpha: int, radius: int):
+        alpha = round(255 * (100 - transparency) / 100)
+        self._background_top = QColor(theme.GRID_BG_TOP)
+        self._background_top.setAlpha(min(255, alpha + 6))
+        self._background_bottom = QColor(theme.GRID_BG_BOTTOM)
+        self._background_bottom.setAlpha(alpha)
+        self._border_color = QColor(theme.GRID_BORDER)
+        self._border_color.setAlpha(border_alpha)
+        self._corner_radius = radius
+        self.update()
 
-        刻意不在 QImage/QPixmap 上做离屏缓存：PySide6/Windows 下离屏
-        QPainter 对象在解释器退出阶段可能触发堆损坏。这里每次只画两张
-        小圆角路径，开销远低于文件列表刷新。
-        """
+    def paintEvent(self, event):
+        """只改变格子底色和外边缘，文件文字和图标使用原有颜色。"""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         width, height = self.width(), self.height()
+        radius = min(self._corner_radius, (width - 1) / 2, (height - 1) / 2)
         path = QPainterPath()
-        path.addRoundedRect(
-            QRectF(0.5, 0.5, width - 1, height - 1),
-            CORNER_RADIUS, CORNER_RADIUS)
+        path.addRoundedRect(QRectF(0.5, 0.5, width - 1, height - 1), radius, radius)
         base = QLinearGradient(0, 0, 0, height)
-        base.setColorAt(0.0, COLOR_BG)
-        base.setColorAt(1.0, COLOR_BG_BOTTOM)
+        base.setColorAt(0.0, self._background_top)
+        base.setColorAt(1.0, self._background_bottom)
         painter.fillPath(path, QBrush(base))
-
-        inner = QPainterPath()
-        inner.addRoundedRect(
-            QRectF(1.5, 1.5, width - 3, height - 3),
-            CORNER_RADIUS - 1, CORNER_RADIUS - 1)
-        painter.setPen(QPen(COLOR_INNER_HIGHLIGHT, 1))
-        painter.drawPath(inner)
-        painter.setPen(QPen(COLOR_BORDER, 1))
-        painter.drawPath(path)
+        if self._border_color.alpha():
+            painter.setPen(QPen(self._border_color, 1))
+            painter.drawPath(path)
 
         if not self._bar_mode and not self._collapsed:
             # 分隔线跟随实际布局几何（标题行与列表之间的空隙），不用固定
@@ -1189,49 +1202,40 @@ class FileWidget(QWidget):
             painter.setPen(QPen(QBrush(separator), 1))
             painter.drawLine(14, sep_y, width - 14, sep_y)
 
-        # 极淡的顶部斜向高光 + 四角短线：营造"石墨玻璃"的科技感，
-        # 不使用发光/霓虹，也不会盖住图标和文字。
-        sheen = QLinearGradient(0, 0, width, height * 0.55)
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
-        sheen.setColorAt(0.45, QColor(255, 255, 255, 4))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.fillPath(path, QBrush(sheen))
-
-        painter.setPen(QPen(QColor(127, 179, 164, 72), 1))
-        inset, tick = 9, 8
-        for x, y, dx, dy in (
-                (inset, inset, 1, 1),
-                (width - inset, inset, -1, 1),
-                (inset, height - inset, 1, -1),
-                (width - inset, height - inset, -1, -1)):
-            painter.drawLine(x, y, x + tick * dx, y)
-            painter.drawLine(x, y, x, y + tick * dy)
+        if (self._border_color.alpha() and self._resizable
+                and not self._collapsed and not self._layout_locked):
+            painter.setPen(QPen(QColor(127, 179, 164, 72), 1))
+            inset, tick = 9, 8
+            for x, y, dx, dy in (
+                    (inset, inset, 1, 1),
+                    (width - inset, inset, -1, 1),
+                    (inset, height - inset, 1, -1),
+                    (width - inset, height - inset, -1, -1)):
+                painter.drawLine(x, y, x + tick * dx, y)
+                painter.drawLine(x, y, x, y + tick * dy)
 
         if self._drag_active:
-            highlight = QPainterPath()
-            highlight.addRoundedRect(
-                QRectF(1, 1, width - 2, height - 2),
-                CORNER_RADIUS - 1, CORNER_RADIUS - 1)
-            painter.fillPath(highlight, QColor(127, 179, 164, 26))
+            painter.fillPath(path, QColor(127, 179, 164, 26))
             painter.setPen(QPen(theme.GRID_ACCENT, 1.5))
-            painter.drawPath(highlight)
+            painter.drawPath(path)
 
     # ---------- 窗口拖动与位置记忆 ----------
 
     def mousePressEvent(self, event):
-        """按下：优先响应右下边缘的尺寸调整，其次空白处拖动窗口。"""
-        if event.button() == Qt.LeftButton:
+        """按下：从边缘调整尺寸，或从标题栏拖动窗口。"""
+        if not self._layout_locked and event.button() == Qt.LeftButton:
             edge = self._edge_at(event.position().toPoint())
             if edge is not None:
+                self._edit_start_geometry = self.geometry()
                 self._resize_edge = edge
                 self._resize_from = (event.globalPosition().toPoint(),
                                      self.x(), self.y(),
                                      self.width(), self.height())
-                self._drag_screens = current_screen_rects()
                 event.accept()
                 return
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            self._drag_screens = current_screen_rects()
+            if self._bar_mode or self._in_title_area(event.position().y()):
+                self._edit_start_geometry = self.geometry()
+                self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -1244,7 +1248,7 @@ class FileWidget(QWidget):
                 self._resize_edge, (x0, y0, width0, height0), delta, peers)
             # 缩放同样不能越出屏幕：右/下缘拖过头时以屏幕边缘为界收住
             clamped = clamp_rect_to_screens(
-                QRect(*geometry), self._drag_screens or current_screen_rects())
+                QRect(*geometry), current_screen_rects())
             geometry = (clamped.x(), clamped.y(),
                         clamped.width(), clamped.height())
             if guides:
@@ -1252,9 +1256,6 @@ class FileWidget(QWidget):
             else:
                 self._hide_guides()
             self.setGeometry(*geometry)
-            if self._position_ready:
-                self._pos_timer.start(POSITION_SAVE_DELAY_MS)   # 左/上边缘会改位置
-            self._size_timer.start(SIZE_SAVE_DELAY_MS)
             event.accept()
             return
         if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
@@ -1267,12 +1268,10 @@ class FileWidget(QWidget):
                 else:
                     self._hide_guides()
             # 屏幕边界钳制：拖到边缘/拖出屏幕时，格子会停在屏幕可见区域内
-            pos = clamp_rect_to_screens(
+            target = clamp_rect_to_screens(
                 QRect(pos, QSize(self.width(), self.height())),
-                self._drag_screens or current_screen_rects()).topLeft()
-            self.move(pos)
-            if self._position_ready:
-                self._pos_timer.start(POSITION_SAVE_DELAY_MS)
+                current_screen_rects())
+            self.setGeometry(target)
         elif not (event.buttons() & Qt.LeftButton):
             edge = self._edge_at(event.position().toPoint())
             cursors = {"bottom-right": Qt.SizeFDiagCursor,
@@ -1290,14 +1289,49 @@ class FileWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        """释放鼠标：结束尺寸调整或窗口拖动（尺寸由防抖定时器持久化）。"""
+        """释放鼠标：仅在完成实际编辑后保存布局。"""
+        if event.button() == Qt.LeftButton and self._edit_start_geometry is not None:
+            start = self._edit_start_geometry
+            resizing = self._resize_edge is not None
+            self._finish_layout_edit()
+            self._clamp_into_screens()
+            if not self._layout_locked and self.geometry() != start:
+                if resizing:
+                    self._emit_size()
+                else:
+                    self._emit_position()
+        super().mouseReleaseEvent(event)
+
+    def _finish_layout_edit(self):
+        self._edit_start_geometry = None
         self._resize_edge = None
         self._resize_from = None
         self._drag_pos = None
-        self._drag_screens = None
         self._hide_guides()
-        self._clamp_into_screens()       # 兜底：鼠标操作结束后保证完全在屏幕内
-        super().mouseReleaseEvent(event)
+
+    def cancel_layout_edit(self):
+        if self._edit_start_geometry is not None:
+            self.setGeometry(self._edit_start_geometry)
+            self._finish_layout_edit()
+        self.unsetCursor()
+
+    def set_layout_locked(self, locked: bool):
+        self._layout_locked = bool(locked)
+        hint = "布局已锁定" if locked else "拖动标题栏可移动格子"
+        self.title_label.setToolTip(f"{self.title}\n{hint}")
+        if locked:
+            self.cancel_layout_edit()
+        self.update()
+
+    def layout_size(self):
+        if self._bar_mode:
+            return QSize(SEARCH_BAR_WIDTH, self._bar_height)
+        width, height = self._init_size
+        return QSize(width, self.title_bar_height() if self._collapsed else height)
+
+    def remember_layout_size(self):
+        if not self._collapsed and not self._bar_mode:
+            self._init_size = self.width(), self.height()
 
     def title_bar_height(self) -> int:
         """收起形态的窗口高度：上边距 + 标题行理想高度 + 下边距。
@@ -1357,6 +1391,12 @@ class FileWidget(QWidget):
         if collapsed == self._collapsed:
             return
         self._collapsed = collapsed
+        self.cancel_layout_edit()
+        action = "展开格子" if collapsed else "收起格子"
+        self.collapse_btn.setText("+" if collapsed else "-")
+        self.collapse_btn.setAccessibleName(action)
+        self.collapse_btn.setToolTip(action)
+        anchor = self.geometry().topLeft()
         if collapsed:
             self._expanded_height = self.height()
             self.list_widget.hide()
@@ -1368,7 +1408,7 @@ class FileWidget(QWidget):
             height = self._expanded_height or self._init_size[1]
             self.resize(self.width(),
                         max(MIN_WIDGET_H, min(MAX_WIDGET_H, int(height))))
-        self._clamp_into_screens()       # 展开变高 / 收窄后：保证不越出屏幕
+        self._clamp_into_screens(anchor)
         self.update()                     # 重绘（收起时不画标题分隔线）
         if notify and self.on_collapse_changed is not None:
             self.on_collapse_changed(self, collapsed)
@@ -1414,20 +1454,15 @@ class FileWidget(QWidget):
         if self.guide_hide is not None:
             self.guide_hide()
 
-    def _clamp_into_screens(self) -> bool:
-        """把窗口整体收进最近的屏幕内；位置/尺寸真的被修正时保存并返回 True。
-
-        拖动、调整尺寸、收起/展开、搜索条展开都可能把窗口带出屏幕（拖到边缘、
-        换显示器、分辨率变化），这里做统一兜底：格子永远不会停在屏幕可见区域之外。
-        """
+    def _clamp_into_screens(self, anchor=None) -> bool:
+        """临时限制窗口可见范围。"""
         rect = QRect(self.x(), self.y(), self.width(), self.height())
-        clamped = clamp_rect_to_screens(rect, current_screen_rects())
+        screens = current_screen_rects()
+        anchored = next((area for area in screens if anchor is not None and area.contains(anchor)), None)
+        clamped = clamp_rect_to_screens(rect, [anchored] if anchored is not None else screens)
         if clamped == rect:
             return False
         self.setGeometry(clamped)
-        if self._position_ready:
-            self._emit_position()
-        self._size_timer.start(SIZE_SAVE_DELAY_MS)
         return True
 
     def _clamp_size(self, size):
@@ -1447,7 +1482,7 @@ class FileWidget(QWidget):
 
     def _edge_at(self, pos):
         """返回上下左右边缘/角落热区名称；不在热区内时返回 None。"""
-        if not self._resizable or self._collapsed:
+        if self._layout_locked or not self._resizable or self._collapsed:
             return None                    # 扁平搜索条 / 收起形态：不允许拖边缘改尺寸
         at_left = pos.x() < RESIZE_EDGE
         at_right = pos.x() >= self.width() - RESIZE_EDGE
@@ -1536,23 +1571,20 @@ class FileWidget(QWidget):
         """
         if self._collapsed:
             return
+        self.remember_layout_size()
         if self.on_size_changed is not None:
             self.on_size_changed(self)
 
     def showEvent(self, event):
         """首次显示后位置即视为有效，之后的移动才需要记忆。"""
-        self._position_ready = True
         super().showEvent(event)
+        self._clamp_into_screens()
+        self._position_ready = True
 
     def hideEvent(self, event):
-        """隐藏前若还有未保存的位置/尺寸则立即保存。"""
+        """隐藏时结束尚未完成的拖动或缩放。"""
+        self.cancel_layout_edit()
         self._hide_guides()
-        if self._pos_timer.isActive():
-            self._pos_timer.stop()
-            self._emit_position()
-        if self._size_timer.isActive():
-            self._size_timer.stop()
-            self._emit_size()
         super().hideEvent(event)
 
     def _emit_position(self):
@@ -1853,9 +1885,9 @@ class FileWidget(QWidget):
         menu.addAction("打开文件夹", self._open_folder)
         if not self._bar_mode:              # 扁平搜索条固定单列显示，无需预览方式
             self._show_preview_menu(menu)
-        menu.addAction("整齐排列全部格子",
-                       lambda: self.on_tidy_layout()
-                       if self.on_tidy_layout else None)
+        tidy = menu.addAction("整齐排列全部格子",
+                              lambda: self.on_tidy_layout() if self.on_tidy_layout else None)
+        tidy.setEnabled(not self._layout_locked)
         if not self._bar_mode:
             menu.addAction("展开格子" if self._collapsed else "收起格子",
                            lambda: self.set_collapsed(not self._collapsed))
@@ -1997,6 +2029,7 @@ class SearchWidget(FileWidget):
         self.accent_bar.hide()
         self.count_label.hide()
         self.open_btn.hide()
+        self.collapse_btn.hide()
         self.layout().setContentsMargins(8, 6, 8, 6)
         self.setAcceptDrops(False)         # 搜索条不接受拖入
         self.search_edit = QLineEdit(self)
@@ -2033,6 +2066,7 @@ class SearchWidget(FileWidget):
 
     def _apply_bar_height(self):
         """按结果行数决定窗口高度：无结果=只有搜索框，有结果=向下展开显示结果。"""
+        anchor = self.geometry().topLeft()
         rows = min(self._result_rows, SEARCH_RESULT_MAX_ROWS)
         if rows <= 0:                      # 无结果：收起列表，只剩输入框
             self.list_widget.hide()
@@ -2045,9 +2079,10 @@ class SearchWidget(FileWidget):
             margins = self.layout().contentsMargins()
             height = (self._bar_base_height() + self.layout().spacing()
                       + rows * row_h + margins.bottom())
+        self._bar_height = height
         if self.height() != height:
             self.resize(self.width(), height)
-        self._clamp_into_screens()       # 搜索条贴着屏幕底部时展开会越界：及时收回
+        self._clamp_into_screens(anchor)
 
     def _set_result_rows(self, rows: int):
         """更新结果行数并据此调整窗口高度（0 = 收起为纯搜索条）。"""

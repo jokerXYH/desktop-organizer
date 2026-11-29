@@ -1,7 +1,7 @@
 {
-  "version": "2.13.0",
-  "url": "https://github.com/jokerXYH/desktop-organizer/releases/download/v2.13.0/desktop-organizer_v2.13.0.exe",
-  "sha256": "2b995c229a44a2f5b89ded2ce90628efc43efdeac38c66bddece57a76583b223",
+  "version": "2.14.0",
+  "url": "https://github.com/jokerXYH/desktop-organizer/releases/download/v2.14.0/desktop-organizer_v2.14.0.exe",
+  "sha256": "eccde5db37a8db1c2d9725d13ee9a77eb0e951716a583784f192238a9fa4d38e",
   "page": "https://github.com/jokerXYH/desktop-organizer/releases/latest",
-  "notes": "修复打开文件/文件夹时偶发的原生崩溃（实机日志多次记录 0x8001010D，改为独立线程分发 ShellExecute）；样式对齐修复：标题分隔线不再穿过首行条目、收起条消除底部 16px 死空间；性能优化：拼音搜索缓存（逐键搜索提速约 2.4 倍）、图标采样与磁盘 stat 复用；界面细节：菜单禁用项可读、搜索框一键清空。"
+  "notes": "新增格子布局锁定与双屏位置恢复，支持调整透明度、边框和圆角，整理预览与撤销失败处理更清晰。"
 }

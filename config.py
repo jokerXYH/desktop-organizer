@@ -11,7 +11,7 @@ import sys
 from typing import Any, Dict, List
 
 # 应用版本号（语义化版本：主版本.次版本.修订号；与 README / CHANGELOG 同步更新）
-APP_VERSION = "2.13.0"
+APP_VERSION = "2.14.0"
 
 # 配置目录与文件路径常量
 CONFIG_DIR = os.path.join(
@@ -41,6 +41,10 @@ def app_dir() -> str:
 # 默认收纳根目录：程序目录下的"收纳库"（可跨机器使用；面板中可随时修改）
 _DEFAULT_STORAGE_ROOT = os.path.join(app_dir(), "收纳库")
 
+GRID_TRANSPARENCY_RANGE = (10, 45)
+GRID_BORDER_LEVELS = (0, 36, 88)
+GRID_CORNER_RADII = (0, 12, 20)
+
 # 默认配置
 DEFAULT_CONFIG: Dict[str, Any] = {
     "storageRoot": _DEFAULT_STORAGE_ROOT,          # 收纳根目录
@@ -50,6 +54,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "shellMenu": False,                            # 桌面右键菜单记录值；实际以注册表为准
     "previewIcons": True,                          # 格子预览：True=图标视图 False=紧凑列表
     "gameMode": False,                             # 游戏模式：隐藏格子并暂停监听
+    "layoutLocked": False,
+    "gridTransparency": 32,
+    "gridBorder": GRID_BORDER_LEVELS[1],
+    "gridCornerRadius": GRID_CORNER_RADII[1],
     "widgetPositions": {},                         # 格子位置记忆：{分类名: "x,y"}
     "widgetLayouts": {},                           # 显示器感知布局：{分类键: {x,y,w,h,screen,screenRect}}
     "widgetSizes": {},                             # 格子窗口尺寸：{分类名: "宽,高"}（拖拽调整）
@@ -78,8 +86,11 @@ V2_MARKER_KEY = "widgetPositions"
 # 后在 UI 线程里抛异常（例如 categories 变成字符串、widgetSizes 变成列表）。
 _BOOL_KEYS = {"includeShortcuts", "includeFolders", "autostart", "shellMenu",
               "previewIcons", "gameMode", "autoOrganize", "searchGrid",
-              "confirmOrganize", "trayTipShown"}
-_INT_KEYS = {"autoOrganizeDelay"}
+              "confirmOrganize", "trayTipShown", "layoutLocked"}
+_INT_RANGES = {"autoOrganizeDelay": (0, 86400),
+               "gridTransparency": GRID_TRANSPARENCY_RANGE}
+_INT_OPTIONS = {"gridBorder": GRID_BORDER_LEVELS,
+                "gridCornerRadius": GRID_CORNER_RADII}
 _STR_KEYS = {"storageRoot", "updateUrl", "panelGeometry"}
 _DICT_KEYS = {"widgetPositions", "widgetLayouts", "widgetSizes",
               "widgetScales", "widgetPreviews", "widgetCollapsed",
@@ -98,9 +109,13 @@ def _sanitize_config(data: Dict[str, Any]) -> Dict[str, Any]:
         if key in _BOOL_KEYS:
             if isinstance(value, bool):
                 clean[key] = value
-        elif key in _INT_KEYS:
-            if isinstance(value, int) and not isinstance(value, bool):
-                clean[key] = max(0, min(86400, value))
+        elif key in _INT_RANGES:
+            if type(value) is int:
+                lower, upper = _INT_RANGES[key]
+                clean[key] = max(lower, min(upper, value))
+        elif key in _INT_OPTIONS:
+            if type(value) is int and value in _INT_OPTIONS[key]:
+                clean[key] = value
         elif key in _STR_KEYS:
             if isinstance(value, str):
                 clean[key] = value

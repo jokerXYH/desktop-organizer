@@ -879,18 +879,20 @@ USER_COORDS = {
 }
 
 
-def _arrange_user_like_layout(ctx):
+def _arrange_user_like_layout(ctx, monkeypatch):
     """把测试上下文布置成"真机同形的凌乱现场"（供整齐排列用例使用）。"""
     ctx.config["categories"] = list(USER_CATEGORIES)
     ctx.set_search_grid(False)          # 聚焦 8 个分类格子的栅格（顺带重建）
     for widget in ctx.widgets:
         if widget.title in USER_COORDS:
             widget.setGeometry(*USER_COORDS[widget.title])
+    screen = _FakeScreen("layout-test", QRect(0, 0, 1920, 1040))
+    monkeypatch.setattr(QApplication, "screenAt", lambda _point: screen)
 
 
-def test_tidy_layout_produces_even_grid(ctx):
+def test_tidy_layout_produces_even_grid(ctx, monkeypatch):
     """整齐排列：凌乱布局归一为统一 16px 间距的规整栅格，并写回配置。"""
-    _arrange_user_like_layout(ctx)
+    _arrange_user_like_layout(ctx, monkeypatch)
 
     ctx.tidy_layout()
 
@@ -917,9 +919,9 @@ def test_tidy_layout_produces_even_grid(ctx):
     assert saved["widgetSizes"]["文档"] == "312,432"
 
 
-def test_tidy_layout_second_run_is_noop(ctx):
+def test_tidy_layout_second_run_is_noop(ctx, monkeypatch):
     """再点一次「整齐排列」不应有任何变化（幂等）。"""
-    _arrange_user_like_layout(ctx)
+    _arrange_user_like_layout(ctx, monkeypatch)
     ctx.tidy_layout()
     before = [(w.x(), w.y(), w.width(), w.height()) for w in ctx.widgets]
     ctx.tidy_layout()
@@ -945,7 +947,10 @@ def test_collapse_state_persists_across_rebuild(ctx):
 
 def test_new_widget_default_placement_no_overlap(ctx):
     """无位置记忆的格子按右侧列排队落位，不与任何已有格子重叠。"""
+    ctx.config["categories"] = ["文档", "图片"]
+    ctx.config["searchGrid"] = False
     ctx.config["widgetPositions"].pop("文档", None)
+    ctx.config["widgetLayouts"].pop("文档", None)
     cfg.save_config(ctx.config)
 
     ctx.rebuild_widgets()

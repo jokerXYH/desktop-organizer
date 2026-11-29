@@ -86,10 +86,16 @@ def record_screen_name(record) -> str:
 
 
 def find_screen_by_identity(identity: str, screens: Iterable):
+    parts = identity.rsplit("|", 2)
+    model, serial = parts[1:] if len(parts) == 3 else ("", "")
+    serial_matches = []
     for screen in screens:
-        if screen_identity(screen) == identity:
+        current = screen_identity(screen)
+        if current == identity:
             return screen
-    return None
+        if serial and current.rsplit("|", 2)[-2:] == [model, serial]:
+            serial_matches.append(screen)
+    return serial_matches[0] if len(serial_matches) == 1 else None
 
 
 def _contains_fully(screen_rect: QRect, rect: QRect) -> bool:
@@ -174,20 +180,13 @@ def restore_layout(record, screens) -> Optional[LayoutResolution]:
         if screen is not None:
             new_area = screen.availableGeometry()
             old_area = _parse_rect(record.get("screenRect", ""))
-            if old_area is None or old_area == new_area:
-                return LayoutResolution(saved, QRect(saved), False, False, screen)
-            if not _geometry_changed_significantly(old_area, new_area):
+            if old_area is None or not _geometry_changed_significantly(old_area, new_area):
                 clamped = _clamp_to_screen(saved, screen)
                 return LayoutResolution(
                     saved, clamped, False, clamped != saved, screen)
             mapped = _map_to_new_geometry(saved, old_area, new_area)
             return LayoutResolution(saved, mapped, False, True, screen)
 
-        containing = next(
-            (item for item in screens
-             if _contains_fully(item.availableGeometry(), saved)), None)
-        if containing is not None:
-            return LayoutResolution(saved, QRect(saved), False, False, containing)
         nearest = _nearest_screen(saved, screens)
         if nearest is not None and nearest.availableGeometry().intersects(saved):
             return LayoutResolution(saved, _clamp_to_screen(saved, nearest),
@@ -225,11 +224,7 @@ def _overlap_ratio(first: QRect, second: QRect) -> float:
 
 
 def resolve_overlaps(rects, screens, gap: int = 16):
-    """消解明显重叠（超过较小窗口 40%），返回与输入等长的新矩形列表。
-
-    只用于启动恢复/整齐排列等"期望规整"的场景；轻微叠放属于用户的自由布局，
-    不会被强行拆开。
-    """
+    """错开位置和大小完全相同的格子，保留其他格子的相对位置。"""
     screens = list(screens or [])
     result = [QRect(rect) for rect in rects]
     if not result or not screens:
@@ -237,6 +232,8 @@ def resolve_overlaps(rects, screens, gap: int = 16):
 
     for index in range(1, len(result)):
         rect = result[index]
+        if rect not in result[:index]:
+            continue
         for _ in range(40):
             blocked = [other for other in result[:index]
                        if _overlap_ratio(rect, other) > 0.4]

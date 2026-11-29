@@ -129,7 +129,9 @@ def test_default_placement_opens_left_column_on_overflow():
 
 
 def test_default_placement_scan_fallback():
-    """右侧列与整块左侧都放不下：贴左缘自上而下扫描空位。"""
+    """两侧列已满时在屏内寻找可用空位。"""
     rects = [_r(16, 16, 304, 1000), _r(1600, 16, 304, 1000)]
     pos = plan_default_placement(rects, (304, 200), SCREEN)
-    assert pos == QPoint(16, 16 + 1000 + WIDGET_GAP)
+    placed = _r(pos.x(), pos.y(), 304, 200)
+    assert SCREEN.contains(placed)
+    assert not any(rect.intersects(placed) for rect in rects)

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QComboBox, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox,
-                               QPushButton, QScrollArea, QStackedWidget,
+                               QPushButton, QScrollArea, QSlider, QStackedWidget,
                                QTextBrowser, QVBoxLayout, QWidget)
 
 import autostart
@@ -85,6 +85,10 @@ class GlassCheckBox(QCheckBox):
         painter.setFont(self.font())
         painter.drawText(QRect(box + 8, 0, self.width() - box - 8, self.height()),
                          Qt.AlignLeft | Qt.AlignVCenter, self.text())
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(COLOR_ACCENT), 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(0.5, -2, 2, 2), 5, 5)
 
 
 # ---------- 关于页（详情介绍 / 更新日志 / 免责声明） ----------
@@ -198,6 +202,7 @@ class ControlPanel(QWidget):
         """
         super().__init__()
         self.ctx = ctx
+        self.file_operation_active = False
         self.setWindowTitle(f"桌面分类助手 v{cfg.APP_VERSION} - 控制面板")
         # 控制面板保持原生边框与不透明深色背景：稳定、可缩放、可最小化；
         # 桌面格子才是半透明玻璃（见 widgets.FileWidget）。
@@ -249,6 +254,7 @@ class ControlPanel(QWidget):
         footer = QHBoxLayout()
         self.status_label = QLabel("就绪")
         self.status_label.setObjectName("statusLabel")
+        self.status_label.setWordWrap(True)
         footer.addWidget(self.status_label, 1)
         self.open_storage_btn = QPushButton("打开收纳库")
         self.open_storage_btn.setToolTip("在资源管理器中打开收纳库目录")
@@ -387,7 +393,7 @@ class ControlPanel(QWidget):
         layout.setSpacing(16)
 
         hero, hero_layout = self._make_card(
-            "整理桌面", "整理前可先预览确认；所有移动都能撤销。")
+            "整理桌面", "整理前可先预览，已记录的移动可撤销。")
         self.organize_btn = QPushButton("一键整理桌面")
         self.organize_btn.setObjectName("primaryBtn")
         self.organize_btn.setFont(
@@ -473,8 +479,7 @@ class ControlPanel(QWidget):
         self._rebuild_category_checks()
         layout.addWidget(category_card)
 
-        appearance, appearance_layout = self._make_card(
-            "呈现方式", "这些设置会立即应用到桌面格子。")
+        appearance, appearance_layout = self._make_card("外观与布局")
         preview_row = QHBoxLayout()
         preview_label = QLabel("默认预览")
         self.preview_combo = QComboBox()
@@ -485,19 +490,86 @@ class ControlPanel(QWidget):
         preview_row.addWidget(preview_label)
         preview_row.addWidget(self.preview_combo, 1)
         appearance_layout.addLayout(preview_row)
+        appearance_layout.addLayout(self._build_grid_appearance_settings())
         self.search_grid_check = GlassCheckBox("显示桌面搜索条")
         self.search_grid_check.setChecked(
             bool(self.ctx.config.get("searchGrid", False)))
         self.search_grid_check.toggled.connect(
             lambda checked: self.ctx.set_search_grid(checked))
         appearance_layout.addWidget(self.search_grid_check)
-        tidy_btn = QPushButton("整齐排列全部格子")
-        tidy_btn.clicked.connect(
-            lambda: getattr(self.ctx, "tidy_layout", lambda: None)())
-        appearance_layout.addWidget(tidy_btn)
+        self.layout_lock_check = GlassCheckBox("锁定格子布局")
+        self.layout_lock_check.setToolTip("暂停移动、缩放和整齐排列。仍可收起格子和操作文件。")
+        self.layout_lock_check.setChecked(self.ctx.config["layoutLocked"])
+        self.layout_lock_check.toggled.connect(self.ctx.set_layout_locked)
+        appearance_layout.addWidget(self.layout_lock_check)
+        layout_actions = QHBoxLayout()
+        self.tidy_btn = QPushButton("整齐排列")
+        self.tidy_btn.setEnabled(not self.ctx.config["layoutLocked"])
+        self.tidy_btn.clicked.connect(self.ctx.tidy_layout)
+        layout_actions.addWidget(self.tidy_btn)
+        rescue_btn = QPushButton("把格子移回屏幕内")
+        rescue_btn.setToolTip("显示器变化后找回格子。锁定布局时也可使用。")
+        rescue_btn.clicked.connect(self.ctx.reclamp_widgets)
+        layout_actions.addWidget(rescue_btn)
+        appearance_layout.addLayout(layout_actions)
         layout.addWidget(appearance)
         layout.addStretch()
         return self._scroll_page(content)
+
+    def _build_grid_appearance_settings(self):
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(QLabel("底色透明度"), 0, 0)
+        self.grid_transparency = QSlider(Qt.Horizontal)
+        self.grid_transparency.setObjectName("gridTransparency")
+        self.grid_transparency.setAccessibleName("格子底色透明度")
+        self.grid_transparency.setRange(*cfg.GRID_TRANSPARENCY_RANGE)
+        self.grid_transparency.setValue(self.ctx.config["gridTransparency"])
+        grid.addWidget(self.grid_transparency, 0, 1)
+        self.grid_transparency_value = QLabel(f"{self.grid_transparency.value()}%")
+        self.grid_transparency_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        grid.addWidget(self.grid_transparency_value, 0, 2)
+
+        grid.addWidget(QLabel("边框"), 1, 0)
+        self.grid_border_combo = QComboBox()
+        self.grid_border_combo.setAccessibleName("格子边框")
+        for label, value in zip(("无边框", "细边框", "清晰边框"), cfg.GRID_BORDER_LEVELS):
+            self.grid_border_combo.addItem(label, value)
+        self.grid_border_combo.setCurrentIndex(
+            self.grid_border_combo.findData(self.ctx.config["gridBorder"]))
+        grid.addWidget(self.grid_border_combo, 1, 1, 1, 2)
+
+        grid.addWidget(QLabel("圆角"), 2, 0)
+        self.grid_corner_combo = QComboBox()
+        self.grid_corner_combo.setAccessibleName("格子圆角")
+        for label, value in zip(("直角", "柔和圆角", "大圆角"), cfg.GRID_CORNER_RADII):
+            self.grid_corner_combo.addItem(label, value)
+        self.grid_corner_combo.setCurrentIndex(
+            self.grid_corner_combo.findData(self.ctx.config["gridCornerRadius"]))
+        grid.addWidget(self.grid_corner_combo, 2, 1, 1, 2)
+
+        self.grid_transparency.valueChanged.connect(self._change_grid_appearance)
+        self.grid_border_combo.currentIndexChanged.connect(self._change_grid_appearance)
+        self.grid_corner_combo.currentIndexChanged.connect(self._change_grid_appearance)
+        reset = QPushButton("恢复默认外观")
+        reset.clicked.connect(self._reset_grid_appearance)
+        grid.addWidget(reset, 3, 1, 1, 2, Qt.AlignRight)
+        return grid
+
+    def _change_grid_appearance(self):
+        transparency = self.grid_transparency.value()
+        self.grid_transparency_value.setText(f"{transparency}%")
+        self.ctx.set_grid_appearance(transparency, self.grid_border_combo.currentData(),
+                                     self.grid_corner_combo.currentData())
+
+    def _reset_grid_appearance(self):
+        self.grid_transparency.setValue(cfg.DEFAULT_CONFIG["gridTransparency"])
+        self.grid_border_combo.setCurrentIndex(
+            self.grid_border_combo.findData(cfg.DEFAULT_CONFIG["gridBorder"]))
+        self.grid_corner_combo.setCurrentIndex(
+            self.grid_corner_combo.findData(cfg.DEFAULT_CONFIG["gridCornerRadius"]))
 
     def _build_settings_page(self) -> QWidget:
         content = QWidget()
@@ -633,8 +705,32 @@ class ControlPanel(QWidget):
 
     # ---------- 操作回调 ----------
 
+    def _run_file_action(self, action):
+        if self.file_operation_active:
+            return
+        self.file_operation_active = True
+        buttons = (self.organize_btn, self.undo_btn, self.restore_btn)
+        for button in buttons:
+            button.setEnabled(False)
+        try:
+            action()
+        finally:
+            self.file_operation_active = False
+            for button in buttons:
+                button.setEnabled(True)
+
     def _do_organize(self):
-        """一键整理桌面文件/文件夹（可配置先预览确认）并刷新格子。"""
+        self._run_file_action(self._organize)
+
+    @staticmethod
+    def _preview_identity(desktop, name):
+        try:
+            entry = os.lstat(os.path.join(desktop, name))
+        except OSError:
+            return None
+        return entry.st_dev, entry.st_ino, entry.st_mode, entry.st_size, entry.st_mtime_ns
+
+    def _organize(self):
         root = self.root_edit.text().strip()
         if not root:
             QMessageBox.warning(self, "提示", "请先设置收纳目录")
@@ -645,89 +741,156 @@ class ControlPanel(QWidget):
         # 仅收纳"当前显示为格子"的分类：分类没有对应格子时把文件搬进收纳库
         # 会让用户找不到（旧行为是把视频类文件收进无格子的目录后凭空消失）
         enabled = set(self.ctx.config.get("categories", []))   # 搜索格子不在其中
+        only_names = None
+        changed = 0
+        preview_skipped = []
         if self.ctx.config.get("confirmOrganize", True):
             try:
                 preview = org.preview_organize(
                     desktop, root, include_shortcuts, include_folders,
-                    enabled_categories=enabled)
+                    enabled_categories=enabled, skipped_names=preview_skipped)
             except RuntimeError as exc:
                 QMessageBox.critical(self, "整理失败", str(exc))
                 return
+            identities = {name: self._preview_identity(desktop, name)
+                          for _, name in preview}
+            preview = [(category, name) for category, name in preview
+                       if identities[name] is not None]
             if not preview:
-                self.ctx.refresh_status("桌面没有需要整理的文件")
+                message = "桌面没有符合当前整理条件的项目"
+                if preview_skipped:
+                    message += f"，{len(preview_skipped)} 项留在桌面"
+                self.ctx.refresh_status(message)
                 return
-            if not self._confirm_preview(preview):
+            if not self._confirm_preview(preview, len(preview_skipped)):
                 self.ctx.refresh_status("已取消整理")
                 return
+            only_names = {name for _, name in preview
+                          if self._preview_identity(desktop, name) == identities[name]}
+            changed = len(preview) - len(only_names)
         try:
             records, failed, skipped = org.organize_desktop(
                 desktop, root,
                 include_shortcuts=include_shortcuts,
                 include_folders=include_folders, return_failed=True,
-                enabled_categories=enabled)
+                enabled_categories=enabled, only_names=only_names)
         except (RuntimeError, OSError) as exc:
-            # OSError：organizer 里 os.makedirs 建分类目录失败（磁盘只读/权限等），
-            # 旧实现只捕 RuntimeError，会让异常逃出槽函数，用户看不到任何提示。
             QMessageBox.critical(self, "整理失败", str(exc))
             return
-        cfg.append_records([r.to_dict() for r in records])
+        history_error = None
+        if records:
+            try:
+                cfg.append_records([r.to_dict() for r in records])
+            except OSError as exc:
+                history_error = exc
         self.ctx.on_organize(len(records))
-        if skipped:                         # 分类未启用格子：有意留在桌面，必须告知
-            self.ctx.refresh_status(
-                f"{len(skipped)} 项留在桌面：对应分类未显示为格子"
-                "（可在「显示的格子」中勾选后再整理）")
-            return
-        if failed:                          # 失败（被占用等）不再静默，明确告知
+        status = [f"已整理 {len(records)} 项"]
+        if failed:
             names = "、".join(failed[:3])
-            suffix = f" 等 {len(failed)} 项" if len(failed) > 3 else ""
-            self.ctx.refresh_status(
-                f"已整理 {len(records)} 项，{len(failed)} 项失败"
-                f"（{names}{suffix}，可能被占用）")
+            suffix = "等" if len(failed) > 3 else ""
+            status.append(f"{len(failed)} 项未完成（{names}{suffix}）")
+        left_on_desktop = len(set(skipped).union(preview_skipped))
+        if left_on_desktop:
+            status.append(f"{left_on_desktop} 项按当前整理规则留在桌面")
+        if changed:
+            status.append(f"{changed} 项在确认期间发生变化，已跳过")
+        if history_error:
+            status.append("撤销记录保存失败")
+        self.ctx.refresh_status("，".join(status))
+        if history_error:
+            QMessageBox.warning(self, "撤销记录保存失败", str(history_error))
 
-    def _confirm_preview(self, preview) -> bool:
-        """把整理预览结果整理成"分类：n 项"摘要，请用户确认后再执行。"""
-        counts = {}
-        for category, _name in preview:
-            counts[category] = counts.get(category, 0) + 1
-        order = list(org.CATEGORY_RULES.keys()) + [org.FOLDER_CATEGORY]
-        lines = [f"{cat}：{counts[cat]} 项" for cat in order if cat in counts]
-        message = f"本次将整理 {len(preview)} 项：\n\n" + "\n".join(lines)
-        folder_count = counts.get(org.FOLDER_CATEGORY, 0)
-        if folder_count:
-            message += f"\n\n注意：其中包含 {folder_count} 个文件夹，会整体移入收纳库。"
-        message += "\n\n整理后可随时点击“撤销上次整理”恢复。确定开始吗？"
-        answer = QMessageBox.question(
-            self, "整理前预览", message,
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        return answer == QMessageBox.Yes
+    def _confirm_preview(self, preview, skipped_count=0) -> bool:
+        groups = {}
+        for category, name in preview:
+            groups.setdefault(category, []).append(name)
+        order = [cat for cat in (*org.CATEGORY_RULES, org.FOLDER_CATEGORY) if cat in groups]
+        summary = "、".join(f"{cat} {len(groups[cat])} 项" for cat in order)
+        dialog = QDialog(self)
+        dialog.setObjectName("page")
+        dialog.setWindowTitle("整理前预览")
+        dialog.resize(560, 460)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        title = QLabel(f"将移动 {len(preview)} 项到收纳库")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+        destination = QLabel(self.root_edit.text().strip())
+        destination.setTextFormat(Qt.PlainText)
+        destination.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        destination.setWordWrap(True)
+        layout.addWidget(destination)
+        if skipped_count:
+            summary += f"，另有 {skipped_count} 项留在桌面"
+        summary_label = QLabel(summary)
+        summary_label.setWordWrap(True)
+        layout.addWidget(summary_label)
+
+        entries = QListWidget()
+        entries.setAccessibleName("待整理项目，按目标分类排列")
+        entries.setWordWrap(True)
+        entries.addItems([f"{cat}    {name}" for cat in order
+                          for name in sorted(groups[cat], key=str.casefold)])
+        layout.addWidget(entries, 1)
+        if org.FOLDER_CATEGORY in groups:
+            warning = QLabel("同名文件夹会合并，经比对的重复文件可能移入回收站。")
+            warning.setWordWrap(True)
+            layout.addWidget(warning)
+
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = QPushButton("取消")
+        cancel.setDefault(True)
+        cancel.clicked.connect(dialog.reject)
+        actions.addWidget(cancel)
+        confirm = QPushButton("开始整理")
+        confirm.setObjectName("primaryBtn")
+        confirm.clicked.connect(dialog.accept)
+        actions.addWidget(confirm)
+        layout.addLayout(actions)
+        cancel.setFocus()
+        return dialog.exec() == QDialog.Accepted
 
     def _do_undo(self):
-        """撤销最近一次批次整理。"""
-        batch = cfg.pop_last_batch()
-        if not batch:
-            self.ctx.refresh_status("没有可撤销的整理记录")
-            return
-        records = [org.MoveRecord.from_dict(r) for r in batch]
-        restored = org.undo_moves(records)
-        self.ctx.on_undo(len(restored), len(records) - len(restored))
+        self._run_file_action(self._restore_history)
 
     def _do_restore(self):
-        """恢复历史记录中的全部文件到原位置（清空历史，需确认）。"""
+        self._run_file_action(lambda: self._restore_history(restore_all=True))
+
+    def _restore_history(self, restore_all=False):
         history = cfg.load_history()
         if not history:
-            self.ctx.refresh_status("历史记录为空，无需恢复")
-            return
-        answer = QMessageBox.question(
-            self, "恢复全部",
-            f"将尝试把 {len(history)} 条记录中的文件全部移回各自原来的位置，\n"
-            "并清空撤销历史（此操作不能再撤销）。确定要继续吗？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer != QMessageBox.Yes:
+            self.ctx.refresh_status("没有可恢复的整理记录")
             return
         records = [org.MoveRecord.from_dict(r) for r in history]
-        restored = org.undo_moves(records)
-        cfg.save_history([])
-        self.ctx.on_undo(len(restored), len(records) - len(restored))
+        if restore_all:
+            answer = QMessageBox.question(
+                self, "恢复全部",
+                f"将尝试把 {len(history)} 条记录中的项目移回原位置。"
+                "未恢复的记录会保留，可稍后重试。确定继续吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+            batch = records
+        else:
+            latest = records[-1]
+            batch = ([record for record in records if record.batch == latest.batch]
+                     if latest.batch else [latest])
+        restored_paths = []
+        restored = org.undo_moves(batch, restored_paths)
+        history_error = None
+        if restored:
+            completed = {id(record) for record in restored}
+            try:
+                cfg.save_history([raw for record, raw in zip(records, history)
+                                  if id(record) not in completed])
+            except OSError as exc:
+                history_error = exc
+        self.ctx.on_undo(len(restored), len(batch) - len(restored), restored_paths)
+        if history_error:
+            QMessageBox.warning(self, "恢复记录更新失败", str(history_error))
 
     # ---------- 设置项 ----------
 
@@ -976,6 +1139,12 @@ class ControlPanel(QWidget):
         self.game_check.blockSignals(True)
         self.game_check.setChecked(checked)
         self.game_check.blockSignals(False)
+
+    def set_layout_locked(self, locked: bool):
+        self.layout_lock_check.blockSignals(True)
+        self.layout_lock_check.setChecked(locked)
+        self.layout_lock_check.blockSignals(False)
+        self.tidy_btn.setEnabled(not locked)
 
     def set_search_grid_checked(self, checked: bool):
         """由外部（格子右键删除等）同步搜索格子开关，不触发回调。"""
