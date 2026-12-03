@@ -12,7 +12,7 @@ import sys
 import tempfile
 import webbrowser
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
                                QComboBox, QDialog, QFileDialog, QFrame,
@@ -24,11 +24,12 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
 import autostart
 import config as cfg
 import crash_guard
+import hotkeys
 import organizer as org
 import shell_menu
 import theme
 import updater
-from widgets import COLOR_ACCENT, COLOR_TEXT, open_in_shell
+from widgets import COLOR_ACCENT, COLOR_TEXT, open_in_shell, reveal_in_shell
 
 PANEL_WIDTH = 1080   # 面板宽度（左侧导航 + 右侧内容）
 PANEL_HEIGHT = 720   # 面板高度
@@ -91,6 +92,51 @@ class GlassCheckBox(QCheckBox):
             painter.drawRoundedRect(rect.adjusted(0.5, -2, 2, 2), 5, 5)
 
 
+class HotkeyEdit(QLineEdit):
+    """快捷键录制输入框：聚焦后直接按键录入，Backspace/Delete 清空禁用。"""
+
+    hotkey_changed = Signal(str)
+
+    def __init__(self, initial: str = "", parent=None):
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setPlaceholderText("已禁用（点击按快捷键录制）")
+        self.setToolTip("点击此处直接按下想设置的快捷键组合；按 Backspace 清空禁用")
+        self._value = ""
+        self.set_hotkey(initial)
+
+    def hotkey(self) -> str:
+        return self._value
+
+    def set_hotkey(self, spec: str):
+        norm = hotkeys.normalize_hotkey(spec)
+        self._value = norm if norm is not None else ""
+        self.setText(self._value)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.clearFocus()
+            event.accept()
+            return
+        if key in (Qt.Key_Backspace, Qt.Key_Delete):
+            if self._value != "":
+                self._value = ""
+                self.setText("")
+                self.hotkey_changed.emit("")
+            event.accept()
+            return
+        formatted = hotkeys.format_qt_key(key, event.modifiers())
+        if formatted:
+            if formatted != self._value:
+                self._value = formatted
+                self.setText(formatted)
+                self.hotkey_changed.emit(formatted)
+            event.accept()
+            return
+        event.accept()
+
+
 # ---------- 关于页（详情介绍 / 更新日志 / 免责声明） ----------
 
 def latest_changelog_sections(text: str, count: int = 6) -> str:
@@ -134,7 +180,7 @@ def build_about_html(changelog_text: str, storage_root: str = "") -> str:
 <li>桌面悬浮分类格子：把桌面文件一键归入收纳库分类（分类可自定义、可映射任意文件夹）</li>
 <li>一键整理桌面：整理前预览确认，所有移动可撤销；桌面右键 / 托盘菜单均可触发</li>
 <li>收纳库搜索（拼音全拼与首字母）、拖动收纳与取出、格子整齐排列与收起</li>
-<li>全局快捷键：F7 显示/隐藏格子、F8 控制面板、F9 游戏模式</li>
+<li>全局快捷键：默认 F7 显示/隐藏格子、F8 控制面板、F9 游戏模式、Ctrl+Alt+F 聚焦搜索条（可在设置页自定义或单独禁用）</li>
 <li>版本更新：控制面板「检查更新」可检测新版本并一键升级（exe 形态自动替换并重启）</li>
 <li>收纳库位置：{storage}</li>
 <li>配置位置：{config_dir}</li>
@@ -239,9 +285,9 @@ class ControlPanel(QWidget):
         title_block.addWidget(self.page_subtitle_label)
         header.addLayout(title_block)
         header.addStretch()
-        header_hint = QLabel("F8 随时打开")
-        header_hint.setObjectName("sectionHint")
-        header.addWidget(header_hint)
+        self.header_hint = QLabel("F8 随时打开")
+        self.header_hint.setObjectName("sectionHint")
+        header.addWidget(self.header_hint)
         page_layout.addLayout(header)
 
         self.pages = QStackedWidget()
@@ -260,20 +306,10 @@ class ControlPanel(QWidget):
         self.open_storage_btn.setToolTip("在资源管理器中打开收纳库目录")
         self.open_storage_btn.clicked.connect(self._open_storage)
         footer.addWidget(self.open_storage_btn)
-        self.open_config_btn = QPushButton("打开配置目录")
-        self.open_config_btn.setToolTip(
-            f"配置与整理历史都在这里：{cfg.CONFIG_DIR}")
-        self.open_config_btn.clicked.connect(
-            lambda: open_in_shell(cfg.CONFIG_DIR))
-        footer.addWidget(self.open_config_btn)
         self.log_btn = QPushButton("日志")
         self.log_btn.setToolTip("打开崩溃/异常日志目录（排查问题时发给开发者）")
         self.log_btn.clicked.connect(self._open_logs)
         footer.addWidget(self.log_btn)
-        self.about_btn = QPushButton("关于")
-        self.about_btn.setToolTip("详情介绍 / 更新日志 / 免责声明")
-        self.about_btn.clicked.connect(self._show_about)
-        footer.addWidget(self.about_btn)
         self.exit_btn = QPushButton("退出助手")
         self.exit_btn.setObjectName("dangerBtn")
         self.exit_btn.setToolTip(
@@ -304,7 +340,7 @@ class ControlPanel(QWidget):
         self.update_service.downloaded.connect(self._on_update_downloaded)
         self.update_service.progress.connect(self._on_update_progress)
         self._pending_manifest = None
-
+        self.update_hotkey_hints(self.ctx.config.get("hotkeys", {}))
         self._switch_page(0)
 
     def _build_rail(self) -> QWidget:
@@ -349,7 +385,7 @@ class ControlPanel(QWidget):
         return rail
 
     def _switch_page(self, index: int):
-        """切换左侧导航页并同步标题。"""
+        """切换左侧导航页并同步标题（进入格子页/关于页时同步最新信息）。"""
         index = max(0, min(len(self.PAGE_SPECS) - 1, int(index)))
         self.pages.setCurrentIndex(index)
         _label, title, subtitle = self.PAGE_SPECS[index]
@@ -357,6 +393,19 @@ class ControlPanel(QWidget):
         self.page_subtitle_label.setText(subtitle)
         for button_index, button in enumerate(self.nav_buttons):
             button.setChecked(button_index == index)
+        if index == 1:
+            self._rebuild_category_checks()
+        elif index == 3:
+            self._refresh_about_content()
+
+    def update_hotkey_hints(self, mapping: dict):
+        """根据当前快捷键配置更新顶栏提示与设置页输入框。"""
+        clean = hotkeys.sanitize_hotkeys(mapping)
+        panel_key = clean.get("showPanel", "")
+        self.header_hint.setText(f"{panel_key} 随时打开" if panel_key else "托盘随时打开")
+        if hasattr(self, "hotkey_edits"):
+            for action_key, edit in self.hotkey_edits.items():
+                edit.set_hotkey(clean.get(action_key, ""))
 
     @staticmethod
     def _scroll_page(content: QWidget) -> QScrollArea:
@@ -462,7 +511,8 @@ class ControlPanel(QWidget):
         layout.setSpacing(16)
 
         category_card, category_layout = self._make_card(
-            "显示的格子", "勾选需要常驻桌面的分类；自定义分类会出现在这里。")
+            "显示的格子",
+            "勾选需要常驻桌面的分类；同步显示重命名后的标题、条目数与映射路径。")
         cat_row = QHBoxLayout()
         self.add_grid_btn = QPushButton("＋ 新建格子")
         self.add_grid_btn.clicked.connect(self._create_grid)
@@ -472,10 +522,9 @@ class ControlPanel(QWidget):
         cat_row.addWidget(self.map_folder_btn)
         cat_row.addStretch()
         category_layout.addLayout(cat_row)
-        self._cat_grid = QGridLayout()
-        self._cat_grid.setHorizontalSpacing(10)
-        self._cat_grid.setVerticalSpacing(4)
-        category_layout.addLayout(self._cat_grid)
+        self._cat_list = QVBoxLayout()
+        self._cat_list.setSpacing(6)
+        category_layout.addLayout(self._cat_list)
         self._rebuild_category_checks()
         layout.addWidget(category_card)
 
@@ -594,6 +643,12 @@ class ControlPanel(QWidget):
         self.shell_menu_check.setToolTip(shell_menu.platform_menu_hint())
         self.shell_menu_check.toggled.connect(self._toggle_shell_menu)
         startup_layout.addWidget(self.shell_menu_check)
+        self.toast_check = GlassCheckBox("桌面轻浮层反馈（带一键撤销）")
+        self.toast_check.setToolTip("整理、拖入、剪切或操作失败时在屏幕右下角弹出轻提示")
+        self.toast_check.setChecked(
+            bool(self.ctx.config.get("toastEnabled", True)))
+        self.toast_check.toggled.connect(self._toggle_toast)
+        startup_layout.addWidget(self.toast_check)
         startup_layout.addStretch()
 
         organize, organize_layout = self._make_card(
@@ -663,11 +718,43 @@ class ControlPanel(QWidget):
         update_layout.addWidget(self.update_url_edit)
         update_layout.addStretch()
 
+        hotkey_card, hotkey_layout = self._make_card(
+            "全局快捷键",
+            "点击输入框直接按键录制，按 Backspace 或点「禁用」可关闭单项热键（防软件冲突）。")
+        hotkey_grid = QGridLayout()
+        hotkey_grid.setHorizontalSpacing(10)
+        hotkey_grid.setVerticalSpacing(8)
+        hotkey_grid.setColumnStretch(1, 1)
+        self.hotkey_edits = {}
+        current_hotkeys = hotkeys.sanitize_hotkeys(self.ctx.config.get("hotkeys", {}))
+        for row_idx, (action_key, default_key, label_text) in enumerate(hotkeys.HOTKEY_SPECS):
+            lbl = QLabel(label_text)
+            edit = HotkeyEdit(current_hotkeys.get(action_key, default_key))
+            edit.hotkey_changed.connect(
+                lambda val, key=action_key: self._on_hotkey_edited(key, val))
+            clear_btn = QPushButton("禁用")
+            clear_btn.setObjectName("ghostBtn")
+            clear_btn.setFixedWidth(60)
+            clear_btn.clicked.connect(
+                lambda _checked=False, key=action_key: self._clear_hotkey(key))
+            hotkey_grid.addWidget(lbl, row_idx, 0)
+            hotkey_grid.addWidget(edit, row_idx, 1)
+            hotkey_grid.addWidget(clear_btn, row_idx, 2)
+            self.hotkey_edits[action_key] = edit
+        hotkey_layout.addLayout(hotkey_grid)
+        hotkey_actions = QHBoxLayout()
+        hotkey_actions.addStretch()
+        self.hotkey_reset_btn = QPushButton("恢复默认快捷键")
+        self.hotkey_reset_btn.clicked.connect(self._reset_hotkeys)
+        hotkey_actions.addWidget(self.hotkey_reset_btn)
+        hotkey_layout.addLayout(hotkey_actions)
+
         columns = QHBoxLayout()
         columns.setSpacing(16)
         columns.addWidget(startup, 1)
         columns.addWidget(organize, 1)
         layout.addLayout(columns)
+        layout.addWidget(hotkey_card)
         bottom = QHBoxLayout()
         bottom.setSpacing(16)
         bottom.addWidget(launch, 1)
@@ -680,28 +767,48 @@ class ControlPanel(QWidget):
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(16)
-        card, card_layout = self._make_card(
-            "桌面分类助手",
-            "Windows 桌面文件整理工具 · 完全本地运行 · 不上传任何文件")
-        summary = QLabel(
-            "桌面悬浮分类格子、一键整理、拖拽收纳、拼音搜索与可撤销历史。\n"
-            "所有文件与配置都保存在本机；版本号与完整更新日志可在下方查看。")
-        summary.setObjectName("sectionHint")
-        summary.setWordWrap(True)
-        card_layout.addWidget(summary)
-        detail_btn = QPushButton("查看完整介绍与更新日志")
-        detail_btn.clicked.connect(self._show_about)
-        card_layout.addWidget(detail_btn)
-        layout.addWidget(card)
+        layout.setSpacing(14)
 
-        paths, paths_layout = self._make_card("本机位置")
-        paths_layout.addWidget(QLabel(
-            f"收纳库：{self.ctx.config.get('storageRoot', '')}"))
-        paths_layout.addWidget(QLabel(f"配置：{cfg.CONFIG_DIR}"))
+        paths, paths_layout = self._make_card("本机位置与快捷入口")
+        self.about_storage_label = QLabel()
+        self.about_storage_label.setObjectName("sectionHint")
+        self.about_storage_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.about_storage_label.setWordWrap(True)
+        paths_layout.addWidget(self.about_storage_label)
+        config_label = QLabel(f"配置与历史：{cfg.CONFIG_DIR}")
+        config_label.setObjectName("sectionHint")
+        config_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        config_label.setWordWrap(True)
+        paths_layout.addWidget(config_label)
+        btn_row = QHBoxLayout()
+        open_storage = QPushButton("打开收纳库")
+        open_storage.clicked.connect(self._open_storage)
+        self.open_config_btn = QPushButton("打开配置目录")
+        self.open_config_btn.setToolTip(f"配置与整理历史都在这里：{cfg.CONFIG_DIR}")
+        self.open_config_btn.clicked.connect(lambda: open_in_shell(cfg.CONFIG_DIR))
+        btn_row.addWidget(open_storage)
+        btn_row.addWidget(self.open_config_btn)
+        btn_row.addStretch()
+        paths_layout.addLayout(btn_row)
         layout.addWidget(paths)
-        layout.addStretch()
+
+        detail_card, detail_layout = self._make_card("详情介绍、更新日志与免责声明")
+        self.about_browser = QTextBrowser()
+        self.about_browser.setOpenExternalLinks(False)
+        self.about_browser.setMinimumHeight(320)
+        detail_layout.addWidget(self.about_browser, 1)
+        layout.addWidget(detail_card, 1)
+
+        self._refresh_about_content()
         return self._scroll_page(content)
+
+    def _refresh_about_content(self):
+        """同步关于页的收纳库路径与完整 HTML 说明。"""
+        storage = self.ctx.config.get("storageRoot", "")
+        if hasattr(self, "about_storage_label"):
+            self.about_storage_label.setText(f"收纳库：{storage or '（未设置）'}")
+        if hasattr(self, "about_browser"):
+            self.about_browser.setHtml(build_about_html(read_changelog_text(), storage))
 
     # ---------- 操作回调 ----------
 
@@ -720,7 +827,11 @@ class ControlPanel(QWidget):
                 button.setEnabled(True)
 
     def _do_organize(self):
-        self._run_file_action(self._organize)
+        self.run_organize(lightweight=False)
+
+    def run_organize(self, lightweight: bool = False):
+        """执行一键整理；lightweight=True 时不强弹控制面板，仅在需要预览时居中弹窗。"""
+        self._run_file_action(lambda: self._organize(lightweight=lightweight))
 
     @staticmethod
     def _preview_identity(desktop, name):
@@ -730,10 +841,11 @@ class ControlPanel(QWidget):
             return None
         return entry.st_dev, entry.st_ino, entry.st_mode, entry.st_size, entry.st_mtime_ns
 
-    def _organize(self):
+    def _organize(self, lightweight: bool = False):
+        dialog_parent = self if (not lightweight or self.isVisible()) else None
         root = self.root_edit.text().strip()
         if not root:
-            QMessageBox.warning(self, "提示", "请先设置收纳目录")
+            QMessageBox.warning(dialog_parent, "提示", "请先设置收纳目录")
             return
         desktop = org.get_desktop_path()
         include_shortcuts = self.shortcut_check.isChecked()
@@ -750,7 +862,7 @@ class ControlPanel(QWidget):
                     desktop, root, include_shortcuts, include_folders,
                     enabled_categories=enabled, skipped_names=preview_skipped)
             except RuntimeError as exc:
-                QMessageBox.critical(self, "整理失败", str(exc))
+                QMessageBox.critical(dialog_parent, "整理失败", str(exc))
                 return
             identities = {name: self._preview_identity(desktop, name)
                           for _, name in preview}
@@ -761,8 +873,11 @@ class ControlPanel(QWidget):
                 if preview_skipped:
                     message += f"，{len(preview_skipped)} 项留在桌面"
                 self.ctx.refresh_status(message)
+                if lightweight and hasattr(self.ctx, "show_toast"):
+                    self.ctx.show_toast(message)
                 return
-            if not self._confirm_preview(preview, len(preview_skipped)):
+            if not self._confirm_preview(preview, len(preview_skipped),
+                                         parent=dialog_parent):
                 self.ctx.refresh_status("已取消整理")
                 return
             only_names = {name for _, name in preview
@@ -775,7 +890,7 @@ class ControlPanel(QWidget):
                 include_folders=include_folders, return_failed=True,
                 enabled_categories=enabled, only_names=only_names)
         except (RuntimeError, OSError) as exc:
-            QMessageBox.critical(self, "整理失败", str(exc))
+            QMessageBox.critical(dialog_parent, "整理失败", str(exc))
             return
         history_error = None
         if records:
@@ -783,7 +898,6 @@ class ControlPanel(QWidget):
                 cfg.append_records([r.to_dict() for r in records])
             except OSError as exc:
                 history_error = exc
-        self.ctx.on_organize(len(records))
         status = [f"已整理 {len(records)} 项"]
         if failed:
             names = "、".join(failed[:3])
@@ -796,20 +910,38 @@ class ControlPanel(QWidget):
             status.append(f"{changed} 项在确认期间发生变化，已跳过")
         if history_error:
             status.append("撤销记录保存失败")
-        self.ctx.refresh_status("，".join(status))
+        summary_text = "，".join(status)
+        self.ctx.on_organize(len(records))
+        self.ctx.refresh_status(summary_text)
+        if hasattr(self.ctx, "show_toast"):
+            if records:
+                self.ctx.show_toast(
+                    summary_text,
+                    action_text="撤销",
+                    on_action=self.ctx.undo_last_batch,
+                    level="warn" if failed else "info")
+            elif failed or lightweight:
+                self.ctx.show_toast(
+                    summary_text, level="warn" if failed else "info")
         if history_error:
-            QMessageBox.warning(self, "撤销记录保存失败", str(history_error))
+            QMessageBox.warning(dialog_parent, "撤销记录保存失败", str(history_error))
 
-    def _confirm_preview(self, preview, skipped_count=0) -> bool:
+    def _confirm_preview(self, preview, skipped_count=0, parent=None) -> bool:
         groups = {}
         for category, name in preview:
             groups.setdefault(category, []).append(name)
         order = [cat for cat in (*org.CATEGORY_RULES, org.FOLDER_CATEGORY) if cat in groups]
         summary = "、".join(f"{cat} {len(groups[cat])} 项" for cat in order)
-        dialog = QDialog(self)
+        dialog = QDialog(parent)
         dialog.setObjectName("page")
         dialog.setWindowTitle("整理前预览")
         dialog.resize(560, 460)
+        if parent is None:
+            dialog.setStyleSheet(PANEL_QSS)
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                area = screen.availableGeometry()
+                dialog.move(area.center() - dialog.rect().center())
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
@@ -941,27 +1073,106 @@ class ControlPanel(QWidget):
 
     # ---------- 分类格子管理 ----------
 
+    @staticmethod
+    def _count_folder_items(folder: str) -> int:
+        """快速统计目录顶层条目数；目录不存在或无权限时返回 0。"""
+        if not folder or not os.path.isdir(folder):
+            return 0
+        try:
+            with os.scandir(folder) as scan:
+                return sum(1 for _ in scan)
+        except OSError:
+            return 0
+
     def _rebuild_category_checks(self):
-        """按当前配置重建分类勾选列表（内置分类在前，自定义格子随后）。"""
-        while self._cat_grid.count():
-            item = self._cat_grid.takeAt(0)
+        """按当前配置重建格子管理列表：同步展示显示名、条目数、映射路径与快捷操作。"""
+        while self._cat_list.count():
+            item = self._cat_list.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
         self.category_checks = {}
+        self.grid_rows = {}
         categories = self.ctx.config.get("categories", [])
-        names = [n for n in org.CATEGORY_RULES if n != "其他"] + \
-                [cfg.FOLDER_CATEGORY]
+        titles = self.ctx.config.get("gridTitles", {})
+        mapped = self.ctx.config.get("gridPaths", {})
+        root = self.ctx.config.get("storageRoot", "")
+        builtin_set = set(org.CATEGORY_RULES) | {cfg.FOLDER_CATEGORY}
+
+        names = [n for n in org.CATEGORY_RULES if n != "其他"] + [cfg.FOLDER_CATEGORY]
         for name in categories:
             if name not in names and name != "其他":
-                names.append(name)          # 自定义格子
+                names.append(name)          # 自定义 / 映射格子
         names.append("其他")
-        for i, name in enumerate(names):
-            check = GlassCheckBox(name)
+
+        for name in names:
+            row_frame = QFrame()
+            row_frame.setStyleSheet(
+                "QFrame{background:rgba(255,255,255,7);"
+                "border:1px solid rgba(255,255,255,16);border-radius:10px;}"
+                "QFrame QLabel{border:none;background:transparent;}")
+            row_layout = QHBoxLayout(row_frame)
+            row_layout.setContentsMargins(12, 6, 10, 6)
+            row_layout.setSpacing(10)
+
+            display = titles.get(name, name)
+            check = GlassCheckBox(display)
             check.setChecked(name in categories)
             check.toggled.connect(self._save_categories)
             self.category_checks[name] = check
-            self._cat_grid.addWidget(check, i // 4, i % 4)
+            row_layout.addWidget(check)
+
+            folder = mapped.get(name) or (os.path.join(root, name) if root else "")
+            meta_parts = []
+            if name in mapped:
+                meta_parts.append(f"映射：{mapped[name]}")
+            elif name not in builtin_set:
+                meta_parts.append("自定义")
+            elif display != name:
+                meta_parts.append(f"内置：{name}")
+            count = self._count_folder_items(folder)
+            meta_parts.append(f"{count} 项" if count else "空")
+            meta_label = QLabel(" · ".join(meta_parts))
+            meta_label.setObjectName("sectionHint")
+            meta_label.setToolTip(folder)
+            row_layout.addWidget(meta_label, 1)
+
+            open_btn = QPushButton("打开")
+            open_btn.setObjectName("ghostBtn")
+            open_btn.setStyleSheet("padding:4px 10px;")
+            open_btn.clicked.connect(
+                lambda _c=False, path=folder: open_in_shell(path)
+                if path and os.path.isdir(path)
+                else self.ctx.refresh_status("目录尚未创建"))
+            row_layout.addWidget(open_btn)
+
+            rename_btn = QPushButton("重命名")
+            rename_btn.setObjectName("ghostBtn")
+            rename_btn.setStyleSheet("padding:4px 10px;")
+            rename_btn.clicked.connect(
+                lambda _c=False, key=name: self._rename_grid_by_key(key))
+            row_layout.addWidget(rename_btn)
+
+            if name not in builtin_set:
+                remove_btn = QPushButton("移除")
+                remove_btn.setObjectName("ghostBtn")
+                remove_btn.setStyleSheet("padding:4px 10px;color:#E4A39B;")
+                remove_btn.clicked.connect(
+                    lambda _c=False, key=name: self._remove_grid_by_key(key))
+                row_layout.addWidget(remove_btn)
+
+            self._cat_list.addWidget(row_frame)
+            self.grid_rows[name] = row_frame
+
+    def _rename_grid_by_key(self, key: str):
+        fn = getattr(self.ctx, "rename_grid_interactive_by_key", None)
+        if callable(fn):
+            fn(key)
+
+    def _remove_grid_by_key(self, key: str):
+        fn = getattr(self.ctx, "remove_grid_interactive_by_key", None)
+        if callable(fn):
+            fn(key)
 
     def refresh_category_checks(self):
         """供 AppContext 在新建/重命名/删除格子后刷新勾选区。"""
@@ -970,6 +1181,49 @@ class ControlPanel(QWidget):
     def _create_grid(self):
         """新建自定义格子（弹窗与校验逻辑与格子右键菜单共用）。"""
         self.ctx.create_grid_interactive()
+
+    def _toggle_toast(self, checked: bool):
+        """开关桌面轻浮层反馈。"""
+        self.ctx.config["toastEnabled"] = bool(checked)
+        cfg.save_config(self.ctx.config)
+        self.ctx.refresh_status(
+            "已开启桌面轻浮层反馈" if checked else "已关闭桌面轻浮层反馈")
+
+    def _on_hotkey_edited(self, action_key: str, new_spec: str):
+        """用户在设置页修改单个快捷键：先检查重复，再实时重注册。"""
+        current = hotkeys.sanitize_hotkeys(self.ctx.config.get("hotkeys", {}))
+        updated = dict(current)
+        updated[action_key] = new_spec
+        dups = hotkeys.find_duplicate_hotkeys(updated)
+        if dups:
+            spec = next(iter(dups))
+            QMessageBox.warning(
+                self, "快捷键冲突",
+                f"快捷键 {spec} 已被其它功能占用，请换一个组合键。")
+            self.hotkey_edits[action_key].set_hotkey(current.get(action_key, ""))
+            return
+        self._apply_hotkey_mapping(updated)
+
+    def _clear_hotkey(self, action_key: str):
+        self.hotkey_edits[action_key].set_hotkey("")
+        self._on_hotkey_edited(action_key, "")
+
+    def _reset_hotkeys(self):
+        self._apply_hotkey_mapping(dict(hotkeys.DEFAULT_HOTKEYS))
+
+    def _apply_hotkey_mapping(self, mapping: dict):
+        setter = getattr(self.ctx, "set_hotkeys", None)
+        if callable(setter):
+            failed = setter(mapping) or []
+            if failed:
+                QMessageBox.warning(
+                    self, "部分快捷键注册失败",
+                    "以下快捷键可能被其它程序占用，建议换一组按键：\n"
+                    + "、".join(failed))
+        else:
+            self.ctx.config["hotkeys"] = hotkeys.sanitize_hotkeys(mapping)
+            cfg.save_config(self.ctx.config)
+            self.update_hotkey_hints(self.ctx.config["hotkeys"])
 
     def _toggle_autostart(self, checked: bool):
         """开关开机自启；注册表操作失败时回滚勾选并提示。"""
@@ -1190,8 +1444,11 @@ class ControlPanel(QWidget):
         if self._search_pending:
             self._search_pending = False
         for cat, path in results:
-            item = QListWidgetItem(f"{os.path.basename(path)}（{cat}）")
+            name = os.path.basename(path)
+            label = f"{name} [文件夹]（{cat}）" if os.path.isdir(path) else f"{name}（{cat}）"
+            item = QListWidgetItem(label)
             item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
             self.search_list.addItem(item)
         note = "（已达上限，可细化关键词）" if len(results) >= SEARCH_RESULT_LIMIT else ""
         self.ctx.refresh_status(f"搜索到 {len(results)} 个结果{note}")
@@ -1211,14 +1468,14 @@ class ControlPanel(QWidget):
             open_in_shell(path)
 
     def _locate_search_item(self):
-        """在资源管理器中打开当前选中结果所在的文件夹。"""
+        """在资源管理器中打开并精准高亮选中当前搜索结果。"""
         item = self.search_list.currentItem()
         if item is None:
             self.ctx.refresh_status("请先在搜索结果中选中一项")
             return
         path = item.data(Qt.UserRole)
         if path:
-            open_in_shell(os.path.dirname(path))
+            reveal_in_shell(path)
 
     # ---------- 窗口几何记忆 ----------
 

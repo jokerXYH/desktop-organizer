@@ -507,9 +507,27 @@ def move_into(src: str, folder: str) -> str:
     return dst
 
 
+def copy_into(src: str, folder: str) -> str:
+    """把单个外部文件或文件夹复制到指定格子文件夹，返回目标路径（供 Ctrl+C/V 调用）。
+
+    目标重名时自动加后缀；试图把目录复制到自身内部时抛 ValueError 阻止递归死循环。
+    """
+    if not os.path.exists(src):
+        raise FileNotFoundError(f"源路径不存在: {src}")
+    if os.path.isdir(src) and is_within(folder, src):
+        raise ValueError("不能把文件夹复制到它自身内部")
+    os.makedirs(folder, exist_ok=True)
+    dst = unique_path(os.path.join(folder, os.path.basename(src)))
+    if os.path.isdir(src):
+        shutil.copytree(src, dst)
+    else:
+        shutil.copy2(src, dst)
+    return dst
+
+
 def search_storage(root: str, keyword: str,
                    limit: int = 100, extra_dirs=None) -> List[Tuple[str, str]]:
-    """在收纳根目录下递归搜索文件名包含关键词的文件。
+    """在收纳根目录下递归搜索名称包含关键词的文件与文件夹。
 
     :param root: 收纳根目录
     :param keyword: 搜索关键词（大小写不敏感、支持拼音与首字母；空关键词返回空结果）
@@ -523,8 +541,14 @@ def search_storage(root: str, keyword: str,
         return results
 
     def scan(category: str, base_dir: str) -> bool:
-        """扫描一个目录；返回 True 表示已达结果上限、需要整体结束。"""
-        for cur, _dirs, files in os.walk(base_dir):
+        """扫描一个目录（同时匹配子目录与文件）；返回 True 表示已达上限。"""
+        for cur, dirs, files in os.walk(base_dir):
+            for name in dirs:
+                if kw not in name.lower() and not _pinyin_matches(name, kw):
+                    continue
+                if len(results) >= limit:      # 上限校验必须在 append 之前
+                    return True
+                results.append((category, os.path.join(cur, name)))
             for name in files:
                 if kw not in name.lower() and not _pinyin_matches(name, kw):
                     continue

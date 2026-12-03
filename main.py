@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QInputDialog, QMenu,
 import autostart
 import config as cfg
 import crash_guard
+import hotkeys
 import instance_guard
 import layout_store
 import organizer as org
@@ -37,15 +38,22 @@ import win_compat
 from control_panel import ControlPanel
 from search_service import SearchService
 from widgets import (BUILTIN_GRID_NAMES, SEARCH_GRID_TITLE, WIDGET_GAP,
-                     FileWidget, GuideOverlay, SearchWidget,
+                     DesktopToast, FileWidget, GuideOverlay, SearchWidget,
                      clamp_rect_to_screens, current_screen_rects,
-                     plan_default_placement, plan_tidy_layout)
+                     plan_default_placement, plan_tidy_layout,
+                     read_system_file_clipboard, set_system_file_clipboard)
 
 # Windows 全局热键常量
 WM_HOTKEY = 0x0312        # 热键消息编号
-MOD_NOREPEAT = 0x4000     # 不重复触发标志
-VK_F7, VK_F8, VK_F9 = 0x76, 0x77, 0x78                     # F7/F8/F9 虚拟键码
-HOTKEY_F7, HOTKEY_F8, HOTKEY_F9 = 0xB00B, 0xB00C, 0xB00D   # 热键注册 ID
+MOD_NOREPEAT = hotkeys.MOD_NOREPEAT
+VK_F7, VK_F8, VK_F9 = 0x76, 0x77, 0x78                     # 兼容保留常量
+HOTKEY_F7, HOTKEY_F8, HOTKEY_F9, HOTKEY_SEARCH = 0xB00B, 0xB00C, 0xB00D, 0xB00E
+HOTKEY_ACTION_IDS = {
+    "toggleWidgets": HOTKEY_F7,
+    "showPanel": HOTKEY_F8,
+    "toggleGameMode": HOTKEY_F9,
+    "focusSearch": HOTKEY_SEARCH,
+}
 
 # 本入口脚本绝对路径（写注册表自启项用）；打包成 exe 后由 exe 自身启动，
 # 此时 __file__ 是临时解包目录（退出即删），写入自启项会指向不存在的脚本
@@ -175,10 +183,16 @@ class AppContext:
         self._appearance_save_timer.setSingleShot(True)
         self._appearance_save_timer.timeout.connect(self._save_grid_appearance)
         self.tray = None
+        self.act_panel = None        # 托盘"控制面板"菜单项（跟随热键文案同步）
+        self.act_toggle = None       # 托盘"显示/隐藏格子"菜单项
+        self.act_search = None       # 托盘"聚焦搜索条"菜单项
         self.act_game_mode = None    # 托盘"游戏模式"菜单项（供状态同步）
         self.act_auto_organize = None  # 托盘"自动整理"菜单项（供状态同步）
         self.act_layout_lock = None
         self.act_tidy = None
+        self._toast = None           # 桌面右下角轻浮层提示（懒加载）
+        self._hotkey_filter = None   # 动态全局热键过滤器
+        self._registered_hotkeys: dict = {}
         self._game_mode = False
         self._widgets_hidden = False  # F7 手动隐藏状态（跨重建保留）
         self.file_clipboard: list = []  # 内部剪切板：右键"剪切"的文件路径（供跨格子粘贴）
@@ -316,6 +330,7 @@ class AppContext:
                 metrics_scale=metrics,
                 on_zoom_changed=self.handle_zoom_changed,
                 on_size_changed=self.handle_size_changed,
+                on_copy_files=self.handle_copy_files,
                 on_cut_files=self.handle_cut_files,
                 on_paste_files=self.handle_paste_files,
                 clipboard_count=self.clipboard_count,
@@ -487,7 +502,9 @@ class AppContext:
         if self.act_tidy is not None:
             self.act_tidy.setEnabled(not locked)
         cfg.save_config(self.config)
-        self.refresh_status("布局已锁定" if locked else "布局已解锁，可拖动标题栏或调整格子大小")
+        msg = "布局已锁定" if locked else "布局已解锁，可拖动标题栏或调整格子大小"
+        self.refresh_status(msg)
+        self.show_toast(msg)
 
     def tidy_layout(self):
         """整齐排列：把可见格子整理为统一 16px 间距、边缘对齐的规整栅格。
@@ -547,6 +564,8 @@ class AppContext:
         if changed and insufficient_space:
             status += "，空间不足的屏幕已保留原排列"
         self.refresh_status(status)
+        if changed or insufficient_space:
+            self.show_toast(status, level="warn" if insufficient_space else "info")
 
     def handle_collapse_changed(self, widget, collapsed: bool):
         """收起/展开状态变化：写入配置（跨重建保留）。"""
@@ -718,8 +737,129 @@ class AppContext:
 
     def request_quit(self):
         """控制面板「退出助手」：保存几何后退出（位置由 aboutToQuit 统一保存）。"""
+        if self._toast is not None:
+            self._toast.close()
         self.panel.save_geometry()
         QApplication.instance().quit()
+
+    def show_toast(self, message: str, action_text: str = "", on_action=None,
+                   level: str = "info", duration_ms: int = None):
+        """在桌面右下角展示轻量反馈浮层（游戏模式或用户关闭开关时不打扰）。"""
+        if self._game_mode or not self.config.get("toastEnabled", True):
+            return
+        if self._toast is None:
+            self._toast = DesktopToast()
+        self._toast.show_toast(
+            message, action_text=action_text, on_action=on_action,
+            level=level, duration_ms=duration_ms)
+
+    def undo_last_batch(self):
+        """快捷撤销最近一批移动（供桌面轻浮层「撤销」按钮直接触发）。"""
+        self.panel._do_undo()
+
+    def focus_search_bar(self):
+        """快捷聚焦桌面搜索条；若搜索条未开启，则唤起控制面板并聚焦搜索框。"""
+        if self._game_mode:
+            self._widgets_hidden = False
+            self.set_game_mode(False)
+        elif self._widgets_hidden:
+            self._widgets_hidden = False
+            self._apply_visibility()
+            self.refresh_all()
+        search_widget = next((w for w in self.widgets
+                              if isinstance(w, SearchWidget)), None)
+        if search_widget is not None:
+            search_widget.focus_search()
+            return
+        self.show_panel()
+        self.panel._switch_page(0)
+        self.panel.search_edit.setFocus()
+        self.panel.search_edit.selectAll()
+
+    # ---------- 全局热键管理（可自定义与单独禁用） ----------
+
+    def _hotkey_callbacks(self) -> dict:
+        return {
+            "toggleWidgets": self.toggle_widgets,
+            "showPanel": self.show_panel,
+            "toggleGameMode": self.toggle_game_mode,
+            "focusSearch": self.focus_search_bar,
+        }
+
+    def unregister_hotkeys(self):
+        """反注册全部已生效的全局热键并卸载原生事件过滤器。"""
+        if sys.platform == "win32":
+            for hk_id in list(self._registered_hotkeys):
+                try:
+                    ctypes.windll.user32.UnregisterHotKey(None, hk_id)
+                except Exception:
+                    pass
+        self._registered_hotkeys.clear()
+        app = QApplication.instance()
+        if app is not None and self._hotkey_filter is not None:
+            app.removeNativeEventFilter(self._hotkey_filter)
+            self._hotkey_filter = None
+
+    def _sync_hotkey_labels(self):
+        """把当前热键配置同步到控制面板与托盘菜单文案。"""
+        mapping = hotkeys.sanitize_hotkeys(self.config.get("hotkeys", {}))
+        self.panel.update_hotkey_hints(mapping)
+        suffix = lambda key: f" ({mapping[key]})" if mapping.get(key) else ""
+        if self.act_panel is not None:
+            self.act_panel.setText(f"控制面板{suffix('showPanel')}")
+        if self.act_toggle is not None:
+            self.act_toggle.setText(f"显示/隐藏格子{suffix('toggleWidgets')}")
+        if self.act_game_mode is not None:
+            self.act_game_mode.setText(f"游戏模式{suffix('toggleGameMode')}")
+        if self.act_search is not None:
+            self.act_search.setText(f"搜索收纳库{suffix('focusSearch')}")
+
+    def apply_hotkeys(self) -> list:
+        """按当前配置重新注册全局热键，返回注册失败的提示文案列表。"""
+        self.unregister_hotkeys()
+        mapping = hotkeys.sanitize_hotkeys(self.config.get("hotkeys", {}))
+        self.config["hotkeys"] = mapping
+        failed = []
+        callbacks = self._hotkey_callbacks()
+        if sys.platform == "win32":
+            for action_key, _default, label in hotkeys.HOTKEY_SPECS:
+                spec = mapping.get(action_key, "")
+                if not spec:
+                    continue
+                parsed = hotkeys.parse_hotkey(spec)
+                if parsed is None:
+                    continue
+                mod_flags, vk = parsed
+                hk_id = HOTKEY_ACTION_IDS[action_key]
+                try:
+                    ok = bool(ctypes.windll.user32.RegisterHotKey(
+                        None, hk_id, mod_flags, vk))
+                except Exception:
+                    ok = False
+                if ok:
+                    self._registered_hotkeys[hk_id] = callbacks[action_key]
+                else:
+                    failed.append(f"{spec}（{label}）")
+            app = QApplication.instance()
+            if app is not None and self._registered_hotkeys:
+                self._hotkey_filter = GlobalHotkeyFilter(self._registered_hotkeys)
+                app.installNativeEventFilter(self._hotkey_filter)
+        self._sync_hotkey_labels()
+        return failed
+
+    def set_hotkeys(self, mapping: dict) -> list:
+        """保存并立即生效新的快捷键配置；返回与外部软件冲突的列表。"""
+        self.config["hotkeys"] = hotkeys.sanitize_hotkeys(mapping)
+        cfg.save_config(self.config)
+        failed = self.apply_hotkeys()
+        if failed:
+            msg = "部分快捷键被占用：" + "、".join(failed)
+            self.refresh_status(msg)
+            self.show_toast(msg, level="warn")
+        else:
+            self.refresh_status("全局快捷键已更新并生效")
+            self.show_toast("全局快捷键已更新并生效")
+        return failed
 
     def widget_rects(self, current: FileWidget):
         """其它可见格子的矩形列表，供拖动窗口时吸附对齐。"""
@@ -761,38 +901,83 @@ class AppContext:
         self.refresh_status(
             f"「{widget.title}」窗口大小已调整为 {widget.width()}×{widget.height()}")
 
-    # ---------- 跨格子剪切 / 粘贴 ----------
+    # ---------- 跨格子与系统剪贴板（复制 / 剪切 / 粘贴） ----------
+
+    def handle_copy_files(self, paths: list, widget: FileWidget):
+        """复制选中的真实文件到系统剪贴板（可在其它格子或 Windows 资源管理器粘贴）。"""
+        paths = [p for p in paths if p and os.path.exists(p)]
+        if not paths:
+            self.refresh_status("没有可复制的条目")
+            return
+        self.file_clipboard = []
+        set_system_file_clipboard(paths, cut=False)
+        msg = f"已复制 {len(paths)} 项，可在其它格子或资源管理器粘贴（Ctrl+V）"
+        self.refresh_status(msg)
+        self.show_toast(msg)
 
     def handle_cut_files(self, paths: list, widget: FileWidget):
-        """右键"剪切"：记住待移动的条目，随后在目标格子右键"粘贴"完成移动。"""
+        """剪切条目：同时写入内部剪切板与 Windows 系统剪贴板（支持跨应用粘贴移动）。"""
         paths = [p for p in paths if p and os.path.exists(p)]
         self.file_clipboard = paths
         if paths:
-            self.refresh_status(
-                f"已剪切 {len(paths)} 项，右键目标格子选择“粘贴”完成移动")
+            set_system_file_clipboard(paths, cut=True)
+            msg = f"已剪切 {len(paths)} 项，在目标格子或资源管理器粘贴（Ctrl+V）完成移动"
+            self.refresh_status(msg)
+            self.show_toast(msg)
         else:
             self.refresh_status("没有可剪切的条目")
 
     def handle_paste_files(self, widget: FileWidget):
-        """右键"粘贴"：把剪切板里的条目移动到本格子（复用拖入的移动与历史记录）。
+        """粘贴文件到目标格子：兼容内部剪切板与 Windows 资源管理器 Ctrl+C / Ctrl+X。
 
-        被占用导致移动失败的条目保留在剪切板，可直接换个格子或稍后重新粘贴。
+        - 剪切语义（内部剪切板或系统 MoveEffect）：移动文件并记录撤销历史；
+          失败条目保留在内部剪切板供重试。
+        - 复制语义（系统 CopyEffect）：安全复制到目标格子（冲突自动改名，不删源文件）。
         """
-        paths, self.file_clipboard = self.file_clipboard, []
+        if self.file_clipboard:
+            paths, self.file_clipboard = self.file_clipboard, []
+            is_cut = True
+        else:
+            paths, is_cut = read_system_file_clipboard()
+        paths = [p for p in paths if p and os.path.exists(p)]
         if not paths:
             return
-        failed = self.handle_drop(paths, widget) or []
-        remaining = [p for p in failed if os.path.exists(p)]
-        if remaining:
-            self.file_clipboard = remaining
-            names = "、".join(os.path.basename(p) for p in remaining[:3])
-            suffix = f" 等 {len(remaining)} 项" if len(remaining) > 3 else ""
-            self.refresh_status(
-                f"粘贴失败 {len(remaining)} 项（{names}{suffix}），"
-                "已保留在剪切板，可换个格子或稍后重试")
+        if is_cut:
+            failed = self.handle_drop(paths, widget) or []
+            remaining = [p for p in failed if os.path.exists(p)]
+            if remaining:
+                self.file_clipboard = remaining
+                names = "、".join(os.path.basename(p) for p in remaining[:3])
+                suffix = f" 等 {len(remaining)} 项" if len(remaining) > 3 else ""
+                msg = (f"粘贴失败 {len(remaining)} 项（{names}{suffix}），"
+                       "已保留在剪切板，可换个格子或稍后重试")
+                self.refresh_status(msg)
+                self.show_toast(msg, level="warn")
+            return
+
+        # 复制粘贴模式：复制到目标格子
+        copied, failed = [], []
+        for src in paths:
+            try:
+                copied.append(org.copy_into(src, widget.folder))
+            except (OSError, shutil.Error, ValueError):
+                failed.append(src)
+        if copied:
+            widget.refresh()
+        if failed:
+            names = "、".join(os.path.basename(p) for p in failed[:3])
+            extra = f" 等 {len(failed)} 项" if len(failed) > 3 else ""
+            msg = (f"复制到「{widget.title}」：成功 {len(copied)} 项，"
+                   f"失败 {len(failed)} 项（{names}{extra}）")
+            self.refresh_status(msg)
+            self.show_toast(msg, level="warn")
+        elif copied:
+            msg = f"已复制 {len(copied)} 项到「{widget.title}」"
+            self.refresh_status(msg)
+            self.show_toast(msg)
 
     def clipboard_count(self) -> int:
-        """当前剪切板条目数（供右键菜单显示与可用状态）。"""
+        """当前内部剪切板条目数（右键菜单还会联动读取系统剪贴板）。"""
         return len(self.file_clipboard)
 
     # ---------- 桌面搜索格子 ----------
@@ -900,6 +1085,7 @@ class AppContext:
         if old_name in BUILTIN_GRID_NAMES:
             titles[old_name] = new_name       # 只改显示名：键/文件夹/记忆/历史全不动
             cfg.save_config(self.config)
+            self.panel.refresh_category_checks()
             self.rebuild_widgets()
             self.refresh_status(f"格子「{old_name}」已重命名为「{new_name}」")
             return ""
@@ -964,7 +1150,12 @@ class AppContext:
 
     def handle_rename_grid_request(self, widget: FileWidget):
         """格子右键"重命名格子…"入口：弹输入框并执行重命名（内置分类也可改名）。"""
-        current = widget.title                 # 当前显示名（可能已被改过）
+        self.rename_grid_interactive_by_key(widget.grid_key, widget.title)
+
+    def rename_grid_interactive_by_key(self, grid_key: str, current_title: str = None):
+        """按配置键弹窗重命名格子（供格子右键菜单与控制面板「格子」页共用）。"""
+        titles = self.config.get("gridTitles", {})
+        current = current_title or titles.get(grid_key, grid_key)
         new_name, ok = QInputDialog.getText(
             self.panel, "重命名格子", "新名称：", text=current)
         if not ok:
@@ -972,9 +1163,23 @@ class AppContext:
         new_name = new_name.strip()
         if new_name == current:
             return
-        error = self.rename_grid(widget.grid_key, new_name)
+        error = self.rename_grid(grid_key, new_name)
         if error:
             QMessageBox.warning(self.panel, "无法重命名", error)
+
+    def remove_grid_interactive_by_key(self, grid_key: str):
+        """按配置键确认并移除格子（供控制面板「格子」页使用）。"""
+        titles = self.config.get("gridTitles", {})
+        display = titles.get(grid_key, grid_key)
+        hint = "（内置分类，之后可在控制面板重新勾选恢复）" \
+            if grid_key in BUILTIN_GRID_NAMES else ""
+        answer = QMessageBox.question(
+            self.panel, "删除格子",
+            f"从桌面删除「{display}」格子{hint}？\n"
+            "收纳库中的文件夹和文件都会保留，不会丢失。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self.remove_grid(grid_key)
 
     def handle_delete_grid_request(self, widget: FileWidget):
         """格子右键"删除此格子"入口：确认后仅移除格子，不动收纳库文件。"""
@@ -1393,7 +1598,9 @@ class AppContext:
         if records:
             cfg.append_records([r.to_dict() for r in records])
             self.refresh_all()
-            self.refresh_status(f"自动整理：已收纳 {len(records)} 个新文件/文件夹")
+            msg = f"自动整理：已收纳 {len(records)} 个新文件/文件夹"
+            self.refresh_status(msg)
+            self.show_toast(msg, action_text="撤销", on_action=self.undo_last_batch)
         # 基线 = 当前桌面 \ 待确认 \ 被开关跳过的（后两类仍是"新"，
         # 待确认等下一轮、被跳过的等开关打开后有机会再收）
         self._auto_seen |= (set(self._list_desktop())
@@ -1421,6 +1628,7 @@ class AppContext:
         if skipped:
             msg += f"，{skipped} 项未恢复，记录已保留，可稍后重试"
         self.panel.status_label.setText(msg)
+        self.show_toast(msg, level="warn" if skipped else "info")
 
     def on_widgets_rebuild(self):
         """配置变化后重建格子并提示。"""
@@ -1459,11 +1667,19 @@ class AppContext:
         if failed:
             names = "、".join(os.path.basename(p) for p in failed[:3])
             extra = f" 等 {len(failed)} 项" if len(failed) > 3 else ""
-            self.refresh_status(
-                f"收纳到「{widget.title}」：成功 {len(records)} 项，"
-                f"失败 {len(failed)} 项（{names}{extra}，可能被占用）")
+            msg = (f"收纳到「{widget.title}」：成功 {len(records)} 项，"
+                   f"失败 {len(failed)} 项（{names}{extra}，可能被占用）")
+            self.refresh_status(msg)
+            self.show_toast(
+                msg,
+                action_text="撤销" if records else "",
+                on_action=self.undo_last_batch if records else None,
+                level="warn")
         elif records:
-            self.refresh_status(f"已收纳 {len(records)} 项到「{widget.title}」")
+            msg = f"已收纳 {len(records)} 项到「{widget.title}」"
+            self.refresh_status(msg)
+            self.show_toast(
+                msg, action_text="撤销", on_action=self.undo_last_batch)
         return failed
 
     def show_panel(self):
@@ -1474,14 +1690,12 @@ class AppContext:
         self.panel.activateWindow()
 
     def organize_now(self):
-        """一键整理桌面（桌面右键菜单 / 托盘 / 格子右键共用面板同一流程）。
+        """一键整理桌面（桌面右键菜单 / 托盘 / 格子右键轻量化触发）。
 
-        先显示控制面板（预览确认弹窗以面板为父窗口，保证可见与居中）；
-        整理流程本身完全复用 control_panel._do_organize：
-        尊重「整理前先预览确认」开关、写历史、可撤销。
+        不再强制弹出整个控制面板窗口：开启预览时直接居中展示紧凑的预览确认弹窗，
+        关闭预览时静默执行并通过桌面轻浮层（带一键撤销）反馈结果。
         """
-        self.show_panel()
-        QTimer.singleShot(60, self.panel._do_organize)
+        QTimer.singleShot(20, lambda: self.panel.run_organize(lightweight=True))
 
 
 def main():
@@ -1584,28 +1798,6 @@ def main():
     except OSError:
         pass
 
-    # 注册全局热键：F7 显隐格子 / F8 控制面板 / F9 游戏模式（失败时托盘提示）
-    hotkey_filter = None
-    hotkeys_ok = {}
-    hotkeys_failed = []
-    if sys.platform == "win32":
-        for hk_id, vk, label, callback in (
-                (HOTKEY_F7, VK_F7, "F7 显示/隐藏格子", ctx.toggle_widgets),
-                (HOTKEY_F8, VK_F8, "F8 控制面板", ctx.show_panel),
-                (HOTKEY_F9, VK_F9, "F9 游戏模式", ctx.toggle_game_mode)):
-            try:
-                registered = bool(ctypes.windll.user32.RegisterHotKey(
-                    None, hk_id, MOD_NOREPEAT, vk))
-            except Exception:
-                registered = False
-            if registered:
-                hotkeys_ok[hk_id] = callback
-            else:
-                hotkeys_failed.append(label)
-        if hotkeys_ok:
-            hotkey_filter = GlobalHotkeyFilter(hotkeys_ok)
-            app.installNativeEventFilter(hotkey_filter)
-
     # 系统托盘
     tray = QSystemTrayIcon(make_tray_icon())
     menu = QMenu()
@@ -1613,6 +1805,8 @@ def main():
     act_panel.triggered.connect(ctx.show_panel)
     act_organize = QAction("一键整理桌面", menu)
     act_organize.triggered.connect(ctx.organize_now)
+    act_search = QAction("搜索收纳库 (Ctrl+Alt+F)", menu)
+    act_search.triggered.connect(ctx.focus_search_bar)
     act_toggle = QAction("显示/隐藏格子 (F7)", menu)
     act_toggle.triggered.connect(ctx.toggle_widgets)
     act_lock = QAction("锁定格子布局", menu, checkable=True)
@@ -1632,14 +1826,19 @@ def main():
         lambda checked: ctx.set_auto_organize(checked))
     act_quit = QAction("退出", menu)
     act_quit.triggered.connect(app.quit)
-    for act in (act_panel, act_organize, act_toggle, act_lock, act_tidy, act_rescue,
-                act_game, act_auto):
+    for act in (act_panel, act_organize, act_search, act_toggle, act_lock,
+                act_tidy, act_rescue, act_game, act_auto):
         menu.addAction(act)
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
+    ctx.act_panel = act_panel
+    ctx.act_search = act_search
+    ctx.act_toggle = act_toggle
     ctx.act_layout_lock = act_lock
     ctx.act_tidy = act_tidy
+    ctx.act_game_mode = act_game
+    ctx.act_auto_organize = act_auto
     tray.setToolTip(f"桌面分类助手 v{cfg.APP_VERSION}")
     # 左键单击 / 双击托盘图标 = 打开控制面板（符合大多数托盘应用的习惯）
     tray.activated.connect(
@@ -1666,13 +1865,13 @@ def main():
             None, "系统托盘不可用",
             "当前系统没有可用的通知区域（系统托盘），程序无法常驻运行。\n\n"
             "此时关闭控制面板将直接退出程序；请通过桌面快捷方式再次启动。")
-    ctx.act_game_mode = act_game
-    ctx.act_auto_organize = act_auto
 
+    # 注册全局热键（支持在控制面板设置页随时修改或禁用）
+    hotkeys_failed = ctx.apply_hotkeys()
     if hotkeys_failed and ctx.tray is not None:
         tray.showMessage("部分热键不可用",
-                         "、".join(hotkeys_failed) + " 可能被其它程序占用，可从托盘菜单操作。",
-                         QSystemTrayIcon.Warning, 3000)
+                         "、".join(hotkeys_failed) + " 可能被其它程序占用，可在控制面板「设置」中修改。",
+                         QSystemTrayIcon.Warning, 3500)
 
     def _start_widgets():
         """构建格子并恢复状态；自启模式下不主动弹控制面板。"""
@@ -1717,11 +1916,7 @@ def main():
         commit_signal.connect(lambda _manager: _safe_save_positions())
     exit_code = app.exec()
     instance_lock.unlock()
-    for hk_id in hotkeys_ok:
-        try:
-            ctypes.windll.user32.UnregisterHotKey(None, hk_id)
-        except Exception:
-            pass
+    ctx.unregister_hotkeys()
     crash_guard.log_message("正常退出")
     sys.exit(exit_code)
 

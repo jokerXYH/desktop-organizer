@@ -10,8 +10,10 @@ import os
 import sys
 from typing import Any, Dict, List
 
+import hotkeys
+
 # 应用版本号（语义化版本：主版本.次版本.修订号；与 README / CHANGELOG 同步更新）
-APP_VERSION = "2.14.0"
+APP_VERSION = "2.15.0"
 
 # 配置目录与文件路径常量
 CONFIG_DIR = os.path.join(
@@ -73,6 +75,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "updateUrl": "https://github.com/jokerXYH/desktop-organizer/"
                  "releases/latest/download/update.json",  # 新版本清单地址（留空=不检查）
     "confirmOrganize": True,                       # 一键整理前先预览确认
+    "toastEnabled": True,                          # 桌面轻浮层反馈（带一键撤销）
+    "hotkeys": dict(hotkeys.DEFAULT_HOTKEYS),      # 全局快捷键（留空=禁用）
     "trayTipShown": False,                         # 托盘一次性提示是否已展示（提示退出入口）
     "panelGeometry": "",                           # 控制面板位置记忆："x,y,w,h"
     "categories": ["文档", "图片", "视频", "音频", "压缩包", "安装包",
@@ -86,7 +90,7 @@ V2_MARKER_KEY = "widgetPositions"
 # 后在 UI 线程里抛异常（例如 categories 变成字符串、widgetSizes 变成列表）。
 _BOOL_KEYS = {"includeShortcuts", "includeFolders", "autostart", "shellMenu",
               "previewIcons", "gameMode", "autoOrganize", "searchGrid",
-              "confirmOrganize", "trayTipShown", "layoutLocked"}
+              "confirmOrganize", "toastEnabled", "trayTipShown", "layoutLocked"}
 _INT_RANGES = {"autoOrganizeDelay": (0, 86400),
                "gridTransparency": GRID_TRANSPARENCY_RANGE}
 _INT_OPTIONS = {"gridBorder": GRID_BORDER_LEVELS,
@@ -122,6 +126,8 @@ def _sanitize_config(data: Dict[str, Any]) -> Dict[str, Any]:
         elif key in _DICT_KEYS:
             if isinstance(value, dict):
                 clean[key] = value
+        elif key == "hotkeys":
+            clean[key] = hotkeys.sanitize_hotkeys(value)
         elif key == "categories":
             if isinstance(value, list):
                 cats, seen = [], set()

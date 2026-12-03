@@ -1,7 +1,7 @@
 {
-  "version": "2.14.0",
-  "url": "https://github.com/jokerXYH/desktop-organizer/releases/download/v2.14.0/desktop-organizer_v2.14.0.exe",
-  "sha256": "eccde5db37a8db1c2d9725d13ee9a77eb0e951716a583784f192238a9fa4d38e",
+  "version": "2.15.0",
+  "url": "https://github.com/jokerXYH/desktop-organizer/releases/download/v2.15.0/desktop-organizer_v2.15.0.exe",
+  "sha256": "1480ad92e17aa4fc3a14474af5ca4ed7202e3a920502e44254cd9f9a4e862004",
   "page": "https://github.com/jokerXYH/desktop-organizer/releases/latest",
-  "notes": "新增格子布局锁定与双屏位置恢复，支持调整透明度、边框和圆角，整理预览与撤销失败处理更清晰。"
+  "notes": "新增桌面轻浮层反馈与一键撤销、系统剪贴板 Ctrl+C/X/V 与键盘流、文件悬停详情卡片、轻量化一键整理、搜索支持文件夹与高亮定位、搜索条键盘直达、自定义全局快捷键，以及升级版格子管理与内嵌关于页。"
 }

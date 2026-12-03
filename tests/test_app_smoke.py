@@ -39,6 +39,9 @@ def ctx(tmp_path, monkeypatch):
     context.panel.update_service.pool.waitForDone(1000)
     for widget in context.widgets:
         widget.close()
+    if context._toast is not None:
+        context._toast.close()
+    context.unregister_hotkeys()
     context.panel.close()
 
 
@@ -987,9 +990,11 @@ def test_rebuild_positions_are_stable(ctx):
 # ---------- v2.9.2 桌面右键菜单与关于页 ----------
 
 def test_panel_has_shell_menu_and_about(ctx):
-    """面板包含「桌面右键菜单」开关与「关于」按钮。"""
+    """面板包含「桌面右键菜单」开关与左侧内嵌「关于」页（不再在底栏重复）。"""
     assert "桌面右键菜单" in ctx.panel.shell_menu_check.text()
-    assert "关于" in ctx.panel.about_btn.text()
+    assert not hasattr(ctx.panel, "about_btn")
+    assert "关于" in ctx.panel.nav_buttons[3].text()
+    assert "详情介绍" in ctx.panel.about_browser.toPlainText()
 
 
 def test_panel_shell_menu_toggle(ctx, monkeypatch):
@@ -1086,11 +1091,11 @@ def test_save_update_url(ctx):
 
 
 def test_panel_has_exit_entry(ctx):
-    """面板底栏提供「退出助手」与常用入口（用户反馈找不到退出）。"""
+    """面板底栏提供「退出助手」与常用入口，关于页提供配置目录入口。"""
     assert ctx.panel.exit_btn.text() == "退出助手"
     assert ctx.panel.open_storage_btn.text() == "打开收纳库"
     assert ctx.panel.open_config_btn.text() == "打开配置目录"
-    assert "关于" in ctx.panel.about_btn.text()
+    assert "关于" in ctx.panel.nav_buttons[3].text()
 
 
 def test_panel_has_left_navigation_and_pages(ctx):

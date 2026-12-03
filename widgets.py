@@ -10,13 +10,16 @@
   缩放后的 QImage 先缓存再由 GUI 线程转成图标，避免大图/多图卡住界面
 - 窗口拖动结束后通过防抖回调上报位置，实现"格子位置记忆"
 """
+import atexit
 import os
 import stat
+import struct
 import subprocess
 import threading
 import weakref
+from datetime import datetime
 
-from PySide6.QtCore import (QFileInfo, QMimeData, QObject, QPoint, QRect, QRectF,
+from PySide6.QtCore import (QEvent, QFileInfo, QMimeData, QObject, QPoint, QRect, QRectF,
                             QRunnable, QSize, QThreadPool, Qt, QTimer, QUrl,
                             Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont,
@@ -26,7 +29,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont,
 from PySide6.QtWidgets import (QAbstractItemView, QApplication,
                                QFileIconProvider, QHBoxLayout, QInputDialog,
                                QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem,
-                               QListView, QMenu, QMessageBox, QStyle,
+                               QListView, QMenu, QMessageBox, QPushButton, QStyle,
                                QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget)
 
 from organizer import (CATEGORY_RULES, FOLDER_CATEGORY, move_to_recycle_bin,
@@ -293,6 +296,144 @@ def open_in_shell(path: str) -> bool:
         return True
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def reveal_in_shell(path: str) -> bool:
+    """在系统文件管理器中打开所在位置并精准高亮选中目标文件/文件夹。
+
+    目标不存在时退回打开其父目录；失败返回 False（绝不抛异常）。
+    """
+    if not path:
+        return False
+    abs_path = os.path.normpath(os.path.abspath(path))
+    if not os.path.exists(abs_path):
+        parent = os.path.dirname(abs_path)
+        return open_in_shell(parent) if parent and os.path.isdir(parent) else False
+    try:
+        if os.name == "nt":
+            # Windows explorer /select,"<path>" 需要保留引号拼接，避免含空格路径被拆断
+            subprocess.Popen(f'explorer.exe /select,"{abs_path}"')
+            return True
+        if sys_darwin():
+            subprocess.Popen(["open", "-R", abs_path])
+            return True
+        return open_in_shell(os.path.dirname(abs_path))
+    except (OSError, subprocess.SubprocessError):
+        parent = os.path.dirname(abs_path)
+        return open_in_shell(parent) if parent else False
+
+
+def format_file_size(num_bytes: int) -> str:
+    """把字节数格式化为易读的文件大小文本（B / KB / MB / GB）。"""
+    try:
+        size = max(0, int(num_bytes))
+    except (TypeError, ValueError):
+        return "0 B"
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.1f} {unit}" if value < 100 else f"{value:.0f} {unit}"
+    return f"{size} B"
+
+
+def format_entry_tooltip(name: str, full_path: str, info=None,
+                         is_dir: bool = False) -> str:
+    """构造条目的悬停详情卡片文本（完整名、类型/大小、修改时间、所在目录）。"""
+    lines = [str(name or os.path.basename(full_path))]
+    if is_dir:
+        lines.append("类型：文件夹")
+    else:
+        ext = os.path.splitext(lines[0])[1].lstrip(".").upper()
+        type_label = f"{ext} 文件" if ext else "文件"
+        size = getattr(info, "st_size", None)
+        if size is not None:
+            lines.append(f"类型：{type_label}  ·  大小：{format_file_size(size)}")
+        else:
+            lines.append(f"类型：{type_label}")
+    mtime = getattr(info, "st_mtime", None)
+    if mtime is not None:
+        try:
+            stamp = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+            lines.append(f"修改时间：{stamp}")
+        except (OSError, OverflowError, ValueError):
+            pass
+    parent = os.path.dirname(full_path)
+    if parent:
+        lines.append(f"位置：{parent}")
+    return "\n".join(lines)
+
+
+# Windows 资源管理器识别剪切/复制语义的标准 MIME 键（Preferred DropEffect）
+WINDOWS_DROP_EFFECT_MIME = 'application/x-qt-windows-mime;value="Preferred DropEffect"'
+_DROPEFFECT_COPY = 5   # DROPEFFECT_COPY(1) | DROPEFFECT_LINK(4)
+_DROPEFFECT_MOVE = 2   # DROPEFFECT_MOVE(2)
+
+
+_CLIPBOARD_HOOK_INSTALLED = False
+_OWNED_CLIPBOARD_MIME = None
+
+
+def _cleanup_owned_clipboard():
+    """退出前释放由本进程持有的 QMimeData，规避 PySide6 退出阶段剪贴板访问违例。"""
+    try:
+        app = QApplication.instance()
+        if app is None:
+            return
+        clipboard = app.clipboard()
+        if clipboard is None:
+            return
+        owned = _OWNED_CLIPBOARD_MIME() if _OWNED_CLIPBOARD_MIME is not None else None
+        if clipboard.ownsClipboard() or (owned is not None and clipboard.mimeData() is owned):
+            clipboard.clear()
+    except RuntimeError:
+        pass
+
+
+def set_system_file_clipboard(paths: list, cut: bool = False) -> bool:
+    """把本地文件路径写入系统剪贴板（支持与 Windows 资源管理器 Ctrl+C/X/V 互通）。"""
+    global _CLIPBOARD_HOOK_INSTALLED, _OWNED_CLIPBOARD_MIME
+    valid = [os.path.abspath(p) for p in (paths or []) if p and os.path.exists(p)]
+    if not valid:
+        return False
+    clipboard = QApplication.clipboard()
+    if clipboard is None:
+        return False
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(p) for p in valid])
+    effect = _DROPEFFECT_MOVE if cut else _DROPEFFECT_COPY
+    mime.setData(WINDOWS_DROP_EFFECT_MIME, struct.pack("<I", effect))
+    clipboard.setMimeData(mime)
+    _OWNED_CLIPBOARD_MIME = weakref.ref(mime)
+    if not _CLIPBOARD_HOOK_INSTALLED:
+        _CLIPBOARD_HOOK_INSTALLED = True
+        atexit.register(_cleanup_owned_clipboard)
+    return True
+
+
+def read_system_file_clipboard() -> tuple:
+    """从系统剪贴板读取本地文件路径，返回 (paths: list[str], is_cut: bool)。"""
+    clipboard = QApplication.clipboard()
+    if clipboard is None:
+        return [], False
+    mime = clipboard.mimeData()
+    if mime is None or not mime.hasUrls():
+        return [], False
+    paths = []
+    for url in mime.urls():
+        if url.isLocalFile():
+            local = url.toLocalFile()
+            if local and os.path.exists(local):
+                paths.append(local)
+    is_cut = False
+    if mime.hasFormat(WINDOWS_DROP_EFFECT_MIME):
+        raw = bytes(mime.data(WINDOWS_DROP_EFFECT_MIME))
+        if len(raw) >= 4:
+            effect = struct.unpack("<I", raw[:4])[0]
+            is_cut = bool(effect & _DROPEFFECT_MOVE) and not (effect & 1)
+    return paths, is_cut
 
 
 def _icon_stats(icon, size: int = 38):
@@ -863,11 +1004,20 @@ class FileListWidget(QListWidget):
         self.drag_finished_cb = None
         self.delete_cb = None                  # Delete 键删除回调：(paths) -> None
         self.rename_cb = None                  # F2 键重命名回调：(paths) -> None
+        self.open_cb = None                    # Enter 键打开回调：(paths) -> None
+        self.copy_cb = None                    # Ctrl+C 复制回调：(paths) -> None
+        self.cut_cb = None                     # Ctrl+X 剪切回调：(paths) -> None
+        self.paste_cb = None                   # Ctrl+V 粘贴回调：() -> None
         self.zoom_cb = None                    # Ctrl+滚轮缩放回调：(direction) -> None
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragOnly)   # 只作拖动源，接收由外层格子处理
         self.setDefaultDropAction(Qt.MoveAction)
+
+    def selected_paths(self) -> list:
+        """返回当前选中的真实条目路径（自动跳过空状态/上限占位条目）。"""
+        return [it.data(Qt.UserRole) for it in self.selectedItems()
+                if (it.flags() & Qt.ItemIsEnabled) and it.data(Qt.UserRole)]
 
     def wheelEvent(self, event):
         """Ctrl+滚轮缩放整个格子；普通滚轮保持列表滚动。"""
@@ -889,21 +1039,52 @@ class FileListWidget(QListWidget):
         return mime
 
     def keyPressEvent(self, event):
-        """Delete 键：把选中条目交给删除回调；F2 键：交给重命名回调。
+        """常用文件键盘流：Enter 打开 / Ctrl+A 全选 / Ctrl+C/X/V / Delete / F2。
 
         只有带真实路径（UserRole）的业务条目才参与操作；空状态下的提示条目
         没有路径，会自然被过滤掉。
         """
-        if event.key() == Qt.Key_Delete and callable(self.delete_cb):
-            paths = [it.data(Qt.UserRole) for it in self.selectedItems()
-                     if it.data(Qt.UserRole)]
+        key = event.key()
+        mods = event.modifiers()
+        if mods & Qt.ControlModifier:
+            if key == Qt.Key_A:
+                self.clearSelection()
+                for row in range(self.count()):
+                    it = self.item(row)
+                    if it is not None and (it.flags() & Qt.ItemIsEnabled) and it.data(Qt.UserRole):
+                        it.setSelected(True)
+                event.accept()
+                return
+            if key == Qt.Key_C and callable(self.copy_cb):
+                paths = self.selected_paths()
+                if paths:
+                    self.copy_cb(paths)
+                    event.accept()
+                    return
+            if key == Qt.Key_X and callable(self.cut_cb):
+                paths = self.selected_paths()
+                if paths:
+                    self.cut_cb(paths)
+                    event.accept()
+                    return
+            if key == Qt.Key_V and callable(self.paste_cb):
+                self.paste_cb()
+                event.accept()
+                return
+        if key in (Qt.Key_Return, Qt.Key_Enter) and callable(self.open_cb):
+            paths = self.selected_paths()
+            if paths:
+                self.open_cb(paths)
+                event.accept()
+                return
+        if key == Qt.Key_Delete and callable(self.delete_cb):
+            paths = self.selected_paths()
             if paths:
                 self.delete_cb(paths)
                 event.accept()
                 return
-        if event.key() == Qt.Key_F2 and callable(self.rename_cb):
-            paths = [it.data(Qt.UserRole) for it in self.selectedItems()
-                     if it.data(Qt.UserRole)]
+        if key == Qt.Key_F2 and callable(self.rename_cb):
+            paths = self.selected_paths()
             if paths:
                 self.rename_cb(paths)
                 event.accept()
@@ -924,6 +1105,140 @@ class FileListWidget(QListWidget):
         super().startDrag(DRAG_ACTION)
         if callable(self.drag_finished_cb):
             self.drag_finished_cb()
+
+
+class DesktopToast(QWidget):
+    """桌面右下角轻量反馈浮层（石墨玻璃风格，不抢焦点，可选附带一键撤销按钮）。
+
+    鼠标悬停期间暂停自动消失，确保用户有充足时间点击「撤销」。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+            | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self._level = "info"
+        self._action_cb = None
+        self._duration_ms = 3400
+        self._hovered = False
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 10, 10, 10)
+        layout.setSpacing(10)
+
+        self.message_label = QLabel("")
+        self.message_label.setFont(QFont(theme.FONT_FAMILY, 9))
+        self.message_label.setStyleSheet(f"color:{COLOR_TEXT};background:transparent;")
+        self.message_label.setWordWrap(True)
+        self.message_label.setMaximumWidth(320)
+        layout.addWidget(self.message_label, 1)
+
+        self.action_btn = QPushButton("")
+        self.action_btn.setFont(QFont(theme.FONT_FAMILY, 9, QFont.DemiBold))
+        self.action_btn.setCursor(Qt.PointingHandCursor)
+        self.action_btn.setStyleSheet(
+            f"QPushButton{{background:rgba(127,179,164,34);color:{COLOR_ACCENT};"
+            "border:1px solid rgba(127,179,164,120);border-radius:8px;padding:4px 10px;}"
+            "QPushButton:hover{background:rgba(127,179,164,58);color:#F2F8F5;}")
+        self.action_btn.clicked.connect(self._trigger_action)
+        self.action_btn.hide()
+        layout.addWidget(self.action_btn)
+
+        self.close_btn = QToolButton()
+        self.close_btn.setText("×")
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.setStyleSheet(
+            "QToolButton{color:#8B979F;background:transparent;border:none;"
+            "font-size:14px;padding:0 4px;border-radius:6px;}"
+            "QToolButton:hover{background:rgba(255,255,255,18);color:#E6EDF1;}")
+        self.close_btn.clicked.connect(self.hide)
+        layout.addWidget(self.close_btn)
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+
+    def show_toast(self, message: str, action_text: str = "", on_action=None,
+                   level: str = "info", duration_ms: int = None):
+        """展示一条轻浮层提示并自动定位到主屏右下角。"""
+        text = str(message or "").strip()
+        if not text:
+            return
+        self._level = level
+        self._action_cb = on_action if callable(on_action) and action_text else None
+        self.message_label.setText(text)
+        if self._action_cb is not None:
+            self.action_btn.setText(action_text)
+            self.action_btn.show()
+            default_ms = 4800
+        else:
+            self.action_btn.hide()
+            default_ms = 3200
+        self._duration_ms = int(duration_ms if duration_ms is not None else default_ms)
+        self.adjustSize()
+        self._position_bottom_right()
+        self.show()
+        self.raise_()
+        self.update()
+        if not self._hovered:
+            self._timer.start(self._duration_ms)
+
+    def _position_bottom_right(self):
+        screen = QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        margin = 20
+        x = area.x() + area.width() - self.width() - margin
+        y = area.y() + area.height() - self.height() - margin
+        self.move(max(area.x() + 8, x), max(area.y() + 8, y))
+
+    def _trigger_action(self):
+        cb = self._action_cb
+        self._action_cb = None
+        self._timer.stop()
+        self.hide()
+        if callable(cb):
+            cb()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        if self.isVisible():
+            self._timer.start(min(self._duration_ms, 2200))
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        width, height = self.width(), self.height()
+        rect = QRectF(0.5, 0.5, width - 1, height - 1)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 12, 12)
+        bg = QLinearGradient(0, 0, 0, height)
+        top = QColor(theme.GRID_BG_TOP)
+        top.setAlpha(238)
+        bottom = QColor(theme.GRID_BG_BOTTOM)
+        bottom.setAlpha(242)
+        bg.setColorAt(0.0, top)
+        bg.setColorAt(1.0, bottom)
+        painter.fillPath(path, QBrush(bg))
+        border = QColor(theme.PALETTE["danger"] if self._level == "warn"
+                        else theme.GRID_BORDER)
+        border.setAlpha(130 if self._level == "warn" else 72)
+        painter.setPen(QPen(border, 1))
+        painter.drawPath(path)
+
+        accent = QColor(theme.PALETTE["danger"] if self._level == "warn"
+                        else theme.PALETTE["jade"])
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(QRectF(6, 9, 3, max(10, height - 18)), 1.5, 1.5)
 
 
 class GuideOverlay(QWidget):
@@ -987,7 +1302,7 @@ class FileWidget(QWidget):
                  on_new_grid=None, on_map_folder=None,
                  size=None, metrics_scale=None,
                  on_zoom_changed=None, on_size_changed=None,
-                 on_cut_files=None, on_paste_files=None,
+                 on_copy_files=None, on_cut_files=None, on_paste_files=None,
                  clipboard_count=None, guide_show=None, guide_hide=None,
                  collapsed: bool = False, on_collapse_changed=None,
                  on_tidy_layout=None, on_organize_desktop=None,
@@ -1036,6 +1351,7 @@ class FileWidget(QWidget):
         self.on_map_folder = on_map_folder
         self.on_zoom_changed = on_zoom_changed
         self.on_size_changed = on_size_changed
+        self.on_copy_files = on_copy_files
         self.on_cut_files = on_cut_files
         self.on_paste_files = on_paste_files
         self.clipboard_count = clipboard_count
@@ -1135,7 +1451,11 @@ class FileWidget(QWidget):
         self.list_widget.drag_finished_cb = self.refresh   # 拖出结束后立即刷新列表
         self.list_widget.delete_cb = self._delete_paths     # Delete 键删除选中条目
         self.list_widget.rename_cb = self._rename_paths     # F2 键重命名选中条目
-        self.list_widget.zoom_cb = self._zoom              # Ctrl+滚轮缩放
+        self.list_widget.open_cb = self._open_paths         # Enter 键打开选中条目
+        self.list_widget.copy_cb = self._copy_files         # Ctrl+C 复制选中文件
+        self.list_widget.cut_cb = self._cut_paths           # Ctrl+X 剪切选中文件
+        self.list_widget.paste_cb = self._paste_files       # Ctrl+V 粘贴文件
+        self.list_widget.zoom_cb = self._zoom               # Ctrl+滚轮缩放
         self.list_widget.setFont(QFont("Microsoft YaHei UI", 9))
         self.list_widget.setStyleSheet(LIST_QSS)
         self.list_widget.setVerticalScrollMode(QListView.ScrollPerPixel)
@@ -1758,10 +2078,11 @@ class FileWidget(QWidget):
             if was_empty:                     # 由空转非空：撤销引导布局，回到预览方式
                 self._apply_view_mode()
             shown = entries[:MAX_LIST_ITEMS]
-            for _stamp, _is_file, name, full, info in shown:
+            for _stamp, is_file_flag, name, full, info in shown:
                 item = QListWidgetItem(name)
                 item.setData(Qt.UserRole, full)   # 完整路径存 UserRole
-                item.setToolTip(full)
+                item.setToolTip(format_entry_tooltip(
+                    name, full, info, is_dir=(is_file_flag == 0)))
                 if self.preview_icons:
                     item.setTextAlignment(Qt.AlignHCenter)
                 else:
@@ -1828,6 +2149,30 @@ class FileWidget(QWidget):
         if path and not open_in_shell(path):
             self.refresh()          # 文件已被外部删除/占用：立即刷新掉失效条目
 
+    def _open_paths(self, paths):
+        """键盘 Enter 打开选中的文件/文件夹（单次最多打开 10 项防误触）。"""
+        failed = False
+        for path in [p for p in paths if p][:10]:
+            if not open_in_shell(path):
+                failed = True
+        if failed:
+            self.refresh()
+
+    def _paste_files(self):
+        """粘贴剪贴板文件到当前格子。"""
+        if self.on_paste_files is not None:
+            self.on_paste_files(self)
+
+    def _copy_files(self, paths):
+        """把选中的真实文件复制到系统剪贴板（支持粘贴到资源管理器或其它格子）。"""
+        valid = [p for p in paths if p]
+        if not valid:
+            return
+        if self.on_copy_files is not None:
+            self.on_copy_files(valid, self)
+        else:
+            set_system_file_clipboard(valid, cut=False)
+
     def _open_folder(self, _event):
         """点击"打开"：在资源管理器中打开本格子的收纳文件夹。"""
         try:
@@ -1857,8 +2202,7 @@ class FileWidget(QWidget):
         if item is not None:
             path = item.data(Qt.UserRole)
             menu.addAction("打开", lambda: open_in_shell(path))
-            menu.addAction("打开所在位置",
-                           lambda: open_in_shell(os.path.dirname(path)))
+            menu.addAction("打开所在位置", lambda: reveal_in_shell(path))
             paths = [it.data(Qt.UserRole) for it in self.list_widget.selectedItems()
                      if it.flags() & Qt.ItemIsEnabled and it.data(Qt.UserRole)]
             suffix = f"（{len(paths)} 项）" if len(paths) > 1 else ""
@@ -1869,18 +2213,24 @@ class FileWidget(QWidget):
             if len(paths) != 1:
                 act_rename_item.setToolTip("一次只能重命名一项")
             menu.addSeparator()
+            menu.addAction(f"复制{suffix}（Ctrl+C）",
+                           lambda: self._copy_files(paths))
+            menu.addAction(f"剪切{suffix}（Ctrl+X）",
+                           lambda: self._cut_paths(paths))
             menu.addAction(f"复制路径{suffix}", lambda: self._copy_paths(paths))
-            menu.addAction(f"剪切{suffix}", lambda: self._cut_paths(paths))
             menu.addAction(f"删除到回收站{suffix}",
                            lambda: self._delete_paths(paths))
             menu.addSeparator()
         clip_count = self.clipboard_count() if self.clipboard_count else 0
+        if clip_count == 0:
+            sys_paths, _is_cut = read_system_file_clipboard()
+            clip_count = len(sys_paths)
         act_paste = menu.addAction(
             f"粘贴（{clip_count} 项）" if clip_count else "粘贴（无内容）",
-            lambda: self.on_paste_files(self) if self.on_paste_files else None)
+            self._paste_files)
         act_paste.setEnabled(clip_count > 0)
         if clip_count == 0:
-            act_paste.setToolTip("先在有内容的格子上右键选择“剪切”")
+            act_paste.setToolTip("先在格子或资源管理器中复制/剪切文件（Ctrl+C / Ctrl+X）")
         menu.addSeparator()
         menu.addAction("打开文件夹", self._open_folder)
         if not self._bar_mode:              # 扁平搜索条固定单列显示，无需预览方式
@@ -2033,9 +2383,11 @@ class SearchWidget(FileWidget):
         self.layout().setContentsMargins(8, 6, 8, 6)
         self.setAcceptDrops(False)         # 搜索条不接受拖入
         self.search_edit = QLineEdit(self)
-        self.search_edit.setPlaceholderText("搜索收纳库（支持拼音）")
+        self.search_edit.setPlaceholderText("搜索收纳库（拼音，↑↓选 / Enter开 / Esc收）")
         self.search_edit.setClearButtonEnabled(True)   # 一键清空关键词，收起结果
         self.search_edit.setStyleSheet(SEARCH_EDIT_QSS)
+        self.search_edit.installEventFilter(self)
+        self.list_widget.installEventFilter(self)
         self.layout().insertWidget(1, self.search_edit)   # 输入框放在标题栏与列表之间
         self.layout().setStretch(1, 0)     # 输入框只占自身高度，不参与纵向拉伸
         self.layout().setStretch(2, 1)     # 结果列表吃掉展开出来的空间
@@ -2122,13 +2474,79 @@ class SearchWidget(FileWidget):
         results = results or []
         # count_label 在扁平形态下已隐藏：结果数直接体现在展开的行数上
         for category, path in results[:MAX_LIST_ITEMS]:
-            # 单列列表行宽裕，行尾带分类标签方便区分同名文件
-            item = QListWidgetItem(f"{os.path.basename(path)}（{category}）")
+            name = os.path.basename(path)
+            is_dir = os.path.isdir(path)
+            label = f"{name} [文件夹]（{category}）" if is_dir else f"{name}（{category}）"
+            item = QListWidgetItem(label)
             item.setData(Qt.UserRole, path)
-            item.setToolTip(f"[{category}] {path}")
+            item.setToolTip(format_entry_tooltip(name, path, is_dir=is_dir))
             item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             icon = get_file_icon(path)
             if not icon.isNull():
                 item.setIcon(icon)
             self.list_widget.addItem(item)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
         self._set_result_rows(min(len(results), MAX_LIST_ITEMS))
+
+    def focus_search(self):
+        """外部快捷键唤起：显示并聚焦桌面搜索条，全选已有关键词便于直接输入。"""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.search_edit.setFocus(Qt.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def _activate_current_result(self, reveal: bool = False) -> bool:
+        """打开或高亮定位当前选中的搜索结果；无选中项时默认作用于第 1 条。"""
+        item = self.list_widget.currentItem()
+        if item is None and self.list_widget.count() > 0:
+            item = self.list_widget.item(0)
+        if item is None:
+            return False
+        path = item.data(Qt.UserRole)
+        if not path:
+            return False
+        if reveal:
+            return reveal_in_shell(path)
+        return open_in_shell(path)
+
+    def _step_selection(self, delta: int):
+        """在展开的结果列表中上下移动高亮行。"""
+        count = self.list_widget.count()
+        if count <= 0:
+            return
+        row = self.list_widget.currentRow()
+        if row < 0:
+            next_row = 0 if delta >= 0 else count - 1
+        else:
+            next_row = (row + delta) % count
+        self.list_widget.setCurrentRow(next_row)
+
+    def _clear_and_collapse(self):
+        """Esc 快捷收起：清空输入、立即收起结果区并释放焦点。"""
+        self._search_timer.stop()
+        if self.search_edit.text():
+            self.search_edit.clear()
+        self.list_widget.clear()
+        self._set_result_rows(0)
+        self.search_edit.clearFocus()
+
+    def eventFilter(self, watched, event):
+        """桌面搜索条键盘直达：↑/↓ 切换结果，Enter 打开，Ctrl+Enter 定位，Esc 收起。"""
+        if watched in (self.search_edit, self.list_widget) and event.type() == QEvent.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            if key == Qt.Key_Escape:
+                self._clear_and_collapse()
+                return True
+            if key == Qt.Key_Down and self.list_widget.count() > 0:
+                self._step_selection(1)
+                return True
+            if key == Qt.Key_Up and self.list_widget.count() > 0:
+                self._step_selection(-1)
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter) and self.list_widget.count() > 0:
+                self._activate_current_result(reveal=bool(mods & Qt.ControlModifier))
+                return True
+        return super().eventFilter(watched, event)
